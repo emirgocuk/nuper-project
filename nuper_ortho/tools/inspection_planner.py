@@ -19,6 +19,23 @@ from tools.models.generated_inspection_plan import (
     Type,
 )
 
+try:
+    from tools.extractor.collision_engine import (
+        CmmCollisionEngine,
+        build_trimesh_from_cad_metadata,
+        build_trimesh_from_step,
+        compute_raycast_standoff_supports,
+        plan_rrt_star_path,
+    )
+except ImportError:
+    from extractor.collision_engine import (
+        CmmCollisionEngine,
+        build_trimesh_from_cad_metadata,
+        build_trimesh_from_step,
+        compute_raycast_standoff_supports,
+        plan_rrt_star_path,
+    )
+
 
 def parse_datums_from_gdt(gdt_str: Optional[str]) -> List[str]:
     if not gdt_str:
@@ -72,10 +89,41 @@ def solve_tsp_nearest_neighbor_items(entries: List[Dict[str, Any]]) -> List[Dict
     return ordered
 
 
+def compute_verified_standoffs(
+    cad_metadata: Optional[Dict[str, Any]] = None,
+    step_path: Optional[str] = None,
+    standoff_height: float = 20.0,
+    holes: Optional[List[Dict[str, Any]]] = None,
+    up_axis: int = 1,
+) -> List[Dict[str, Any]]:
+    mesh = None
+    if cad_metadata and (cad_metadata.get("mesh") or {}).get("positions_b64"):
+        mesh = build_trimesh_from_cad_metadata(cad_metadata)
+    elif step_path:
+        mesh = build_trimesh_from_step(step_path)
+    if mesh is None:
+        return []
+    if holes is None and cad_metadata:
+        holes = [
+            f for f in (cad_metadata.get("features") or [])
+            if f.get("feature_type") == "INTERNAL_CYLINDER"
+        ]
+    return compute_raycast_standoff_supports(
+        mesh,
+        standoff_height=standoff_height,
+        holes=holes,
+        up_axis=up_axis,
+    )
+
+
 def generate_cmm_waypoints(
     features: List[Dict[str, Any]],
     bbox: Dict[str, List[float]],
-    clearance_margin: float = 25.0
+    clearance_margin: float = 25.0,
+    cad_mesh: Optional[Any] = None,
+    cad_metadata: Optional[Dict[str, Any]] = None,
+    fixture_obstacles: Optional[List[Dict[str, Any]]] = None,
+    safety_margin: float = 1.0,
 ) -> List[Dict[str, Any]]:
     min_pt = bbox.get("min", [0.0, 0.0, 0.0])
     max_pt = bbox.get("max", [100.0, 100.0, 50.0])
@@ -185,6 +233,65 @@ def generate_cmm_waypoints(
             "ph10_angle": current_angle,
             "feed_rate": 150.0,
         })
+
+    mesh_obj = cad_mesh
+    if mesh_obj is None and cad_metadata and (cad_metadata.get("mesh") or {}).get("positions_b64"):
+        mesh_obj = build_trimesh_from_cad_metadata(cad_metadata)
+
+    if (mesh_obj is not None or fixture_obstacles) and len(waypoints) > 1:
+        engine = CmmCollisionEngine(part_mesh=mesh_obj, fixture_obstacles=fixture_obstacles)
+        obs_max_x, obs_max_y, obs_max_z = max_pt[0], max_pt[1], max_z
+        obs_min_x, obs_min_y, obs_min_z = min_pt[0], min_pt[1], min_pt[2] if len(min_pt) > 2 else 0.0
+        for obs in fixture_obstacles or []:
+            if "min" in obs and "max" in obs:
+                obs_min_x = min(obs_min_x, float(obs["min"][0]))
+                obs_min_y = min(obs_min_y, float(obs["min"][1]))
+                obs_min_z = min(obs_min_z, float(obs["min"][2]))
+                obs_max_x = max(obs_max_x, float(obs["max"][0]))
+                obs_max_y = max(obs_max_y, float(obs["max"][1]))
+                obs_max_z = max(obs_max_z, float(obs["max"][2]))
+
+        bounds_min = [obs_min_x - 60.0, obs_min_y - 60.0, min(obs_min_z, safe_z) - 10.0]
+        bounds_max = [obs_max_x + 60.0, obs_max_y + 60.0, max(safe_z, obs_max_z) + 40.0]
+
+        verified: List[Dict[str, Any]] = [waypoints[0]]
+        for wp in waypoints[1:]:
+            prev = verified[-1]
+            if wp["sub_phase"] in ("SAFE_TRAVERSE", "RETRACT_TO_SAFE", "HEAD_ROTATION"):
+                angle = wp.get("ph10_angle", "A0B0")
+                ccd = engine.check_segment_ccd(
+                    prev["position"],
+                    wp["position"],
+                    ph10_angle=angle,
+                    safety_margin=safety_margin,
+                )
+                if ccd["collides"]:
+                    rrt_res = plan_rrt_star_path(
+                        engine,
+                        prev["position"],
+                        wp["position"],
+                        bounds_min=bounds_min,
+                        bounds_max=bounds_max,
+                        ph10_angle=angle,
+                        safety_margin=safety_margin,
+                    )
+                    if rrt_res["success"]:
+                        for mid_pt in rrt_res["path"][1:-1]:
+                            verified.append({
+                                "sub_phase": "RRT_AVOIDANCE",
+                                "position": mid_pt,
+                                "ph10_angle": angle,
+                                "feed_rate": 100.0,
+                                "collision_checked": True,
+                                "planner": "FCL_CCD_RRT_STAR",
+                            })
+                        wp["collision_checked"] = True
+                    else:
+                        wp["collision_checked"] = False
+                else:
+                    wp["collision_checked"] = True
+            verified.append(wp)
+        return verified
 
     return waypoints
 

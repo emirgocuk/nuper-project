@@ -1,7 +1,10 @@
+import importlib.util
 import math
 import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
+
+EDOCR2_AVAILABLE = importlib.util.find_spec("edocr2") is not None
 
 try:
     from extractor.spatial import (
@@ -106,6 +109,68 @@ def extract_fcf_boxes(page: Any) -> List[Dict[str, Any]]:
     except Exception:
         pass
     return fcf_boxes
+
+
+def segment_engineering_drawing_zones(
+    page: Any,
+    page_num: int = 1,
+    pdf_path: Optional[str] = None,
+    use_docling: bool = False,
+) -> Dict[str, Any]:
+    rect = page.rect
+    page_w = float(rect.width)
+    page_h = float(rect.height)
+    title_masks = get_title_block_mask(page_w, page_h)
+    fcf_boxes = extract_fcf_boxes(page)
+
+    try:
+        drawings = prune_hatching_lines(page.get_drawings())
+    except Exception:
+        drawings = []
+
+    all_page_spans: List[Dict[str, Any]] = []
+    dimension_crops: List[Dict[str, Any]] = []
+    page_dict = page.get_text("dict")
+    for block in page_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                txt = (span.get("text") or "").strip()
+                if not txt:
+                    continue
+                bbox = [round(float(b), 1) for b in span.get("bbox", (0, 0, 0, 0))]
+                all_page_spans.append({"text": txt, "bbox": bbox})
+
+    table_regions = detect_table_regions(
+        drawings,
+        all_page_spans,
+        page_w,
+        page_h,
+        pdf_path=pdf_path,
+        page_num=page_num,
+        use_docling=use_docling,
+    )
+
+    for sp in all_page_spans:
+        b = sp["bbox"]
+        if is_inside_mask(tuple(b), title_masks):
+            continue
+        if is_drawing_border_margin(tuple(b), page_w, page_h, text=sp["text"]):
+            continue
+        if is_bbox_in_table_region(b, table_regions):
+            continue
+        if re.search(r"\d", sp["text"]):
+            dimension_crops.append({"text": sp["text"], "bbox": b})
+
+    return {
+        "page": page_num,
+        "backend": "edocr2" if EDOCR2_AVAILABLE else "pymupdf_docling_hybrid",
+        "title_block": [list(m) for m in title_masks],
+        "tables": table_regions,
+        "fcf_boxes": [f["bbox"] for f in fcf_boxes],
+        "dimension_crops": dimension_crops,
+    }
 
 
 def extract_vector_dimensions_from_page(
@@ -454,5 +519,7 @@ def extract_vector_dimensions_from_page(
         "page_height": page_h,
         "dimensions": grouped_dimensions,
         "fcf_annotations": fcf_annotations,
+        "table_regions": table_regions,
+        "segmentation_backend": "edocr2" if EDOCR2_AVAILABLE else "pymupdf_docling_hybrid",
         "total_text_spans": len(spans_pool),
     }

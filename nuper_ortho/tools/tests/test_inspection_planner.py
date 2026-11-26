@@ -2,7 +2,7 @@ import json
 import os
 import pytest
 
-from tools.inspection_planner import generate_inspection_plan
+from tools.inspection_planner import generate_cmm_waypoints, generate_inspection_plan
 from tools.models.generated_inspection_plan import Priority, Type
 
 
@@ -283,3 +283,15 @@ def test_critical_risk_level_touch_parameters_and_root_summaries():
     assert norm_item.risk_level.value == "NORMAL"
     assert norm_item.recommended_touch_count == 4
     assert norm_item.recommended_touch_speed_mms == 5.0
+
+
+def test_waypoints_reroute_around_fixture_obstacle():
+    features = [
+        {"feature_type": "INTERNAL_CYLINDER", "nominal_dimension": 10.0, "center": [-25.0, 0.0, 10.0], "z_top": 10.0},
+        {"feature_type": "INTERNAL_CYLINDER", "nominal_dimension": 10.0, "center": [25.0, 0.0, 10.0], "z_top": 10.0},
+    ]
+    bbox = {"min": [-40.0, -20.0, 0.0], "max": [40.0, 20.0, 10.0]}
+    obstacles = [{"name": "MID_CLAMP", "min": [-2.0, -25.0, 0.0], "max": [2.0, 25.0, 80.0]}]
+
+    wps = generate_cmm_waypoints(features, bbox, clearance_margin=20.0, fixture_obstacles=obstacles, safety_margin=1.0)
+    assert any(w["sub_phase"] == "RRT_AVOIDANCE" for w in wps)

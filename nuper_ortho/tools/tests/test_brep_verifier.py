@@ -88,3 +88,33 @@ def test_ground_truth_benchmark_parts():
                 assert res["verification"] == "PARSED", (
                     f"{part['id']} nominal={nom} uyumsuz olmalıydı fakat CAD_VERIFIED oldu"
                 )
+
+
+def test_build123d_exact_normals_polarity_blind_depth_and_distance(tmp_path):
+    build123d = pytest.importorskip("build123d")
+    from build123d import Box, Cylinder, Align, Pos, export_step
+
+    base = Box(60.0, 40.0, 12.0, align=(Align.CENTER, Align.CENTER, Align.MIN))
+    boss = Pos(15.0, 0.0, 12.0) * Cylinder(4.0, 6.0, align=(Align.CENTER, Align.CENTER, Align.MIN))
+    part = base + boss
+    hole = Pos(-15.0, 0.0, 12.0 - 7.0) * Cylinder(5.0, 7.0, align=(Align.CENTER, Align.CENTER, Align.MIN))
+    part = part - hole
+
+    step_file = tmp_path / "synthetic_brep.stp"
+    export_step(part, str(step_file))
+
+    step_data = parse_step_file(str(step_file))
+    assert step_data["success"] is True
+    assert "build123d" in step_data["kernel"]
+
+    cyls = step_data["cylinders"]
+    holes = [c for c in cyls if c["is_internal"] is True and abs(c["diameter"] - 10.0) < 0.05]
+    bosses = [c for c in cyls if c["is_internal"] is False and abs(c["diameter"] - 8.0) < 0.05]
+    assert len(holes) >= 1, f"Ø10 iç kör delik bulunamadı: {cyls}"
+    assert len(bosses) >= 1, f"Ø8 dış mil bulunamadı: {cyls}"
+    assert holes[0]["is_blind"] is True
+    assert abs(holes[0]["depth"] - 7.0) < 0.05
+
+    plane_dists = [d["value"] for d in step_data["linear_distances"] if d["type"] == "PLANE_PAIR"]
+    assert any(abs(v - 12.0) < 0.002 for v in plane_dists), f"12.0 mm düzlem mesafesi bulunamadı: {plane_dists}"
+    assert any(abs(v - 7.0) < 0.002 for v in plane_dists), f"7.0 mm kör delik taban mesafesi bulunamadı: {plane_dists}"

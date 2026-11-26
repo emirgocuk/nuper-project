@@ -2,8 +2,9 @@
 # Python Çekirdek Bağımlılıkları (Pinned Core Dependencies)
 # Python 3.10 - 3.13 uyumlu
 
-# 1. B-Rep CAD Geometri Çekirdeği (OpenCASCADE 8.0)
+# 1. B-Rep CAD Geometri Çekirdeği (OpenCASCADE 8.0 + build123d)
 cadquery-ocp==8.0.1.1.0
+build123d==0.13.0
 
 # 2. 2D Teknik Resim Vektör & Render Çekirdeği
 pymupdf==1.28.2
@@ -19,4 +20,12 @@ jsonschema==4.26.0
 
 # 5. Doğrulama ve Birim Testler
 pytest==9.1.1
+
+# 6. 3D Mesh, Raycast ve Çarpışma Motoru (FCL)
+trimesh==5.2.2
+rtree==1.4.1
+python-fcl==0.7.0.11
+
+# 7. 2D Doküman Düzen ve Tablo Maskeleme (TableFormer)
+docling==2.154.0
 

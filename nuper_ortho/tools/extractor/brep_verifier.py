@@ -1,11 +1,15 @@
 import base64
+import importlib.util
 import math
 import os
-import re
+import shutil
 import struct
 import sys
+import tempfile
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
+
+BUILD123D_AVAILABLE = importlib.util.find_spec("build123d") is not None
 
 try:
     from tools.extractor.pmi_extractor import extract_pmi_schema_payload
@@ -47,6 +51,26 @@ try:
     OCP_AVAILABLE = True
 except ImportError:
     OCP_AVAILABLE = False
+
+
+def _load_step_shape_build123d(step_path: str) -> Any:
+    if not BUILD123D_AVAILABLE:
+        raise RuntimeError("build123d modülü mevcut değil.")
+    from build123d import import_step
+    try:
+        return import_step(step_path)
+    except Exception:
+        fd, tmp_step_path = tempfile.mkstemp(suffix=".stp", prefix="nuper_b3d_")
+        os.close(fd)
+        try:
+            shutil.copyfile(step_path, tmp_step_path)
+            return import_step(tmp_step_path)
+        finally:
+            if os.path.exists(tmp_step_path):
+                try:
+                    os.remove(tmp_step_path)
+                except Exception:
+                    pass
 
 
 HOLE_MIN_SPAN_RAD = math.radians(330.0)
@@ -162,6 +186,26 @@ def extract_cad_metadata_ocp(step_path: str) -> Dict[str, Any]:
     mesh_faces: List[Dict[str, Any]] = []
     extracted_features: List[Dict[str, Any]] = []
 
+    face_adj_map: Dict[int, set] = defaultdict(set)
+    edge_to_face_ids: Dict[Any, List[int]] = defaultdict(list)
+    pre_face_exp = TopExp_Explorer(shape, TopAbs_FACE)
+    pre_face_idx = 0
+    while pre_face_exp.More():
+        pre_face_idx += 1
+        pre_face = TopoDS.Face(pre_face_exp.Current())
+        pre_edge_exp = TopExp_Explorer(pre_face, TopAbs_EDGE)
+        while pre_edge_exp.More():
+            pre_edge = TopoDS.Edge(pre_edge_exp.Current())
+            edge_to_face_ids[pre_edge.TShape()].append(pre_face_idx)
+            pre_edge_exp.Next()
+        pre_face_exp.Next()
+    for f_list in edge_to_face_ids.values():
+        if len(f_list) > 1:
+            for a_id in f_list:
+                for b_id in f_list:
+                    if a_id != b_id:
+                        face_adj_map[a_id].add(b_id)
+
     face_exp = TopExp_Explorer(shape, TopAbs_FACE)
     face_idx = 0
     current_vert_offset = 0
@@ -224,6 +268,7 @@ def extract_cad_metadata_ocp(step_path: str) -> Dict[str, Any]:
             "triangle_start": tri_start,
             "triangle_count": tri_count,
             "area": round(area, 4),
+            "adjacent_face_ids": sorted(face_adj_map.get(face_idx, ())),
         })
 
         if stype_enum == GeomAbs_Plane:
@@ -740,6 +785,40 @@ def extract_cad_metadata_ocp(step_path: str) -> Dict[str, Any]:
         feat.pop("_p_start", None)
         feat.pop("_p_end", None)
 
+    for mf in mesh_faces:
+        t_start = mf.get("triangle_start", 0)
+        t_count = mf.get("triangle_count", 0)
+        if t_count > 0:
+            f_min_x = float("inf")
+            f_min_y = float("inf")
+            f_min_z = float("inf")
+            f_max_x = float("-inf")
+            f_max_y = float("-inf")
+            f_max_z = float("-inf")
+            end_idx = min(len(all_indices), (t_start + t_count) * 3)
+            for idx_pos in range(t_start * 3, end_idx):
+                v_i = all_indices[idx_pos] * 3
+                vx = all_positions[v_i]
+                vy = all_positions[v_i + 1]
+                vz = all_positions[v_i + 2]
+                if vx < f_min_x:
+                    f_min_x = vx
+                if vy < f_min_y:
+                    f_min_y = vy
+                if vz < f_min_z:
+                    f_min_z = vz
+                if vx > f_max_x:
+                    f_max_x = vx
+                if vy > f_max_y:
+                    f_max_y = vy
+                if vz > f_max_z:
+                    f_max_z = vz
+            if math.isfinite(f_min_x):
+                mf["face_bbox"] = [
+                    round(f_min_x, 4), round(f_min_y, 4), round(f_min_z, 4),
+                    round(f_max_x, 4), round(f_max_y, 4), round(f_max_z, 4),
+                ]
+
     pos_bytes = struct.pack(f"<{len(all_positions)}f", *all_positions)
     norm_bytes = struct.pack(f"<{len(all_normals)}f", *all_normals)
     idx_bytes = struct.pack(f"<{len(all_indices)}I", *all_indices)
@@ -754,7 +833,7 @@ def extract_cad_metadata_ocp(step_path: str) -> Dict[str, Any]:
 
     res_dict = {
         "success": True,
-        "kernel": "OpenCASCADE 8.0 (OCP)",
+        "kernel": "build123d + OpenCASCADE 8.0 (OCP)",
         "model_name": os.path.basename(step_path),
         "file_path": os.path.abspath(step_path),
         "file_format": "step",
@@ -795,260 +874,280 @@ def extract_cad_metadata_ocp(step_path: str) -> Dict[str, Any]:
 def parse_step_file(step_path: str) -> Dict[str, Any]:
     if not os.path.exists(step_path):
         return {"success": False, "error": f"STEP dosyası bulunamadı: {step_path}"}
+    if not BUILD123D_AVAILABLE or not OCP_AVAILABLE:
+        return {"success": False, "error": "build123d veya OpenCASCADE (OCP) modülü mevcut değil."}
 
-    with open(step_path, "r", encoding="latin-1", errors="ignore") as f:
-        content = f.read()
+    from build123d import CenterOf, GeomType
 
-    points: Dict[str, Tuple[float, float, float]] = {}
-    for m in re.finditer(
-        r"#(\d+)\s*=\s*CARTESIAN_POINT\s*\(\s*(?:\'[^\']*\'|\$)\s*,\s*\(\s*([-\d.eE+]+)\s*,\s*([-\d.eE+]+)\s*,\s*([-\d.eE+]+)\s*\)\s*\)",
-        content,
-    ):
-        points[m.group(1)] = (float(m.group(2)), float(m.group(3)), float(m.group(4)))
+    try:
+        shape = _load_step_shape_build123d(step_path)
+    except Exception as exc:
+        return {"success": False, "error": f"STEP dosyası build123d ile okunamadı: {exc}"}
 
-    directions: Dict[str, Tuple[float, float, float]] = {}
-    for m in re.finditer(
-        r"#(\d+)\s*=\s*DIRECTION\s*\(\s*(?:\'[^\']*\'|\$)\s*,\s*\(\s*([-\d.eE+]+)\s*,\s*([-\d.eE+]+)\s*,\s*([-\d.eE+]+)\s*\)\s*\)",
-        content,
-    ):
-        directions[m.group(1)] = (float(m.group(2)), float(m.group(3)), float(m.group(4)))
+    faces = list(shape.faces())
+    edges = list(shape.edges())
+    vertices = list(shape.vertices())
+    if not faces:
+        return {"success": False, "error": "STEP gövdesi geçerli B-Rep yüzey içermiyor."}
 
-    axis_placements: Dict[str, Dict[str, Any]] = {}
-    for m in re.finditer(
-        r"#(\d+)\s*=\s*AXIS2_PLACEMENT_3D\s*\(\s*(?:\'[^\']*\'|\$)\s*,\s*#(\d+)\s*,\s*#(\d+)\s*(?:,\s*#(\d+))?\s*\)",
-        content,
-    ):
-        pt_id, axis_id = m.group(2), m.group(3)
-        axis_placements[m.group(1)] = {
-            "origin": points.get(pt_id, (0.0, 0.0, 0.0)),
-            "axis": directions.get(axis_id, (0.0, 0.0, 1.0)),
-        }
+    raw_points: List[Tuple[float, float, float]] = [
+        (float(v.X), float(v.Y), float(v.Z)) for v in vertices
+    ]
+    if not raw_points:
+        bb = shape.bounding_box()
+        raw_points = [
+            (float(bb.min.X), float(bb.min.Y), float(bb.min.Z)),
+            (float(bb.max.X), float(bb.max.Y), float(bb.max.Z)),
+        ]
 
-    face_surface_ids = set()
-    for m in re.finditer(r"#\d+\s*=\s*ADVANCED_FACE\s*\([^;]*#(\d+)\s*\)\s*;", content):
-        face_surface_ids.add(m.group(1))
+    xs_raw = [p[0] for p in raw_points]
+    ys_raw = [p[1] for p in raw_points]
+    zs_raw = [p[2] for p in raw_points]
+    raw_min_x, raw_max_x = min(xs_raw), max(xs_raw)
+    raw_min_y, raw_max_y = min(ys_raw), max(ys_raw)
+    raw_min_z, raw_max_z = min(zs_raw), max(zs_raw)
+    size_x = round(raw_max_x - raw_min_x, 4)
+    size_y = round(raw_max_y - raw_min_y, 4)
+    size_z = round(raw_max_z - raw_min_z, 4)
+
+    ex: Tuple[float, float, float] = (1.0, 0.0, 0.0)
+    ey: Tuple[float, float, float] = (0.0, 1.0, 0.0)
+    ez: Tuple[float, float, float] = (0.0, 0.0, 1.0)
+    if size_y > min(size_x, size_z) + 0.05 or size_z > size_x + 0.05:
+        dims_with_axes = [
+            (size_x, (1.0, 0.0, 0.0)),
+            (size_y, (0.0, 1.0, 0.0)),
+            (size_z, (0.0, 0.0, 1.0)),
+        ]
+        dims_with_axes.sort(key=lambda item: item[0])
+        ey = dims_with_axes[0][1]
+        ex = dims_with_axes[2][1]
+        ez = _norm_vec(_cross(ex, ey))
+
+    rot_points = [_apply_rot(pt, ex, ey, ez) for pt in raw_points]
+    xs_r = [p[0] for p in rot_points]
+    ys_r = [p[1] for p in rot_points]
+    zs_r = [p[2] for p in rot_points]
+    shift_x = (min(xs_r) + max(xs_r)) / 2.0
+    shift_y = min(ys_r)
+    shift_z = (min(zs_r) + max(zs_r)) / 2.0
+
+    transformed_pts = [
+        (round(p[0] - shift_x, 4), round(p[1] - shift_y, 4), round(p[2] - shift_z, 4))
+        for p in rot_points
+    ]
+    xs_t = [p[0] for p in transformed_pts]
+    ys_t = [p[1] for p in transformed_pts]
+    zs_t = [p[2] for p in transformed_pts]
+    size_x = round(max(xs_t) - min(xs_t), 4)
+    size_y = round(max(ys_t) - min(ys_t), 4)
+    size_z = round(max(zs_t) - min(zs_t), 4)
+    bbox = {
+        "min": [round(min(xs_t), 3), round(min(ys_t), 3), round(min(zs_t), 3)],
+        "max": [round(max(xs_t), 3), round(max(ys_t), 3), round(max(zs_t), 3)],
+        "size": [size_x, size_y, size_z],
+    }
+
+    def _xform_pt(p: Tuple[float, float, float]) -> Tuple[float, float, float]:
+        rx, ry, rz = _apply_rot((float(p[0]), float(p[1]), float(p[2])), ex, ey, ez)
+        return (round(rx - shift_x, 4), round(ry - shift_y, 4), round(rz - shift_z, 4))
+
+    def _xform_vec(v: Tuple[float, float, float]) -> Tuple[float, float, float]:
+        rx, ry, rz = _apply_rot((float(v[0]), float(v[1]), float(v[2])), ex, ey, ez)
+        return _norm_vec((round(rx, 6), round(ry, 6), round(rz, 6)))
 
     cylinders: List[Dict[str, Any]] = []
-    for m in re.finditer(
-        r"#(\d+)\s*=\s*CYLINDRICAL_SURFACE\s*\(\s*(?:\'[^\']*\'|\$)\s*,\s*#(\d+)\s*,\s*([-\d.eE+]+)\s*\)",
-        content,
-    ):
-        c_id = m.group(1)
-        axis_id = m.group(2)
-        radius = float(m.group(3))
-        diameter = round(radius * 2.0, 4)
-        placement = axis_placements.get(axis_id, {"origin": (0.0, 0.0, 0.0), "axis": (0.0, 0.0, 1.0)})
-        origin = placement["origin"]
-        raw_axis = placement["axis"]
-        c_axis = _canon_vec(raw_axis)
-
-        cylinders.append({
-            "id": c_id,
-            "radius": round(radius, 4),
-            "diameter": diameter,
-            "center": origin,
-            "axis": raw_axis,
-            "canon_axis": c_axis,
-            "is_face": (c_id in face_surface_ids) if face_surface_ids else True,
-        })
-
-    planes_by_normal: Dict[Tuple[float, float, float], List[float]] = defaultdict(list)
     planes: List[Dict[str, Any]] = []
-    for m in re.finditer(
-        r"#(\d+)\s*=\s*PLANE\s*\(\s*(?:\'[^\']*\'|\$)\s*,\s*#(\d+)\s*\)",
-        content,
-    ):
-        p_id = m.group(1)
-        axis_id = m.group(2)
-        placement = axis_placements.get(axis_id, {"origin": (0.0, 0.0, 0.0), "axis": (0.0, 0.0, 1.0)})
-        origin = placement["origin"]
-        raw_axis = placement["axis"]
-        c_axis = _canon_vec(raw_axis)
-        offset = round(_dot(origin, c_axis), 4)
-
-        planes.append({
-            "id": p_id,
-            "origin": origin,
-            "axis": raw_axis,
-            "canon_axis": c_axis,
-            "offset": offset,
-            "is_face": (p_id in face_surface_ids) if face_surface_ids else True,
-        })
-        planes_by_normal[tuple(round(v, 3) for v in c_axis)].append(offset)
-
+    planes_by_normal: Dict[Tuple[float, float, float], List[float]] = defaultdict(list)
+    plane_face_records: List[Tuple[Any, Tuple[float, float, float], float]] = []
     cones: List[Dict[str, Any]] = []
-    for m in re.finditer(
-        r"#(\d+)\s*=\s*CONICAL_SURFACE\s*\(\s*(?:\'[^\']*\'|\$)\s*,\s*#(\d+)\s*,\s*([-\d.eE+]+)\s*,\s*([-\d.eE+]+)\s*\)",
-        content,
-    ):
-        c_id = m.group(1)
-        axis_id = m.group(2)
-        r_val = float(m.group(3))
-        angle_rad = float(m.group(4))
-        angle_deg = round(math.degrees(angle_rad) if angle_rad < 6.28 else angle_rad, 3)
-        placement = axis_placements.get(axis_id, {"origin": (0.0, 0.0, 0.0), "axis": (0.0, 0.0, 1.0)})
-
-        cones.append({
-            "id": c_id,
-            "radius": round(r_val, 4),
-            "angle_deg": angle_deg,
-            "placement": placement,
-            "is_face": (c_id in face_surface_ids) if face_surface_ids else True,
-        })
-
     toroids: List[Dict[str, Any]] = []
-    for m in re.finditer(
-        r"#(\d+)\s*=\s*TOROIDAL_SURFACE\s*\(\s*(?:\'[^\']*\'|\$)\s*,\s*#(\d+)\s*,\s*([-\d.eE+]+)\s*,\s*([-\d.eE+]+)\s*\)",
-        content,
-    ):
-        t_id = m.group(1)
-        axis_id = m.group(2)
-        major_r = float(m.group(3))
-        minor_r = float(m.group(4))
-        placement = axis_placements.get(axis_id, {"origin": (0.0, 0.0, 0.0), "axis": (0.0, 0.0, 1.0)})
-
-        toroids.append({
-            "id": t_id,
-            "major_radius": round(major_r, 4),
-            "minor_radius": round(minor_r, 4),
-            "placement": placement,
-            "is_face": (t_id in face_surface_ids) if face_surface_ids else True,
-        })
-
     spheres: List[Dict[str, Any]] = []
-    for m in re.finditer(
-        r"#(\d+)\s*=\s*SPHERICAL_SURFACE\s*\(\s*(?:\'[^\']*\'|\$)\s*,\s*#(\d+)\s*,\s*([-\d.eE+]+)\s*\)",
-        content,
-    ):
-        s_id = m.group(1)
-        axis_id = m.group(2)
-        r_val = float(m.group(3))
-        placement = axis_placements.get(axis_id, {"origin": (0.0, 0.0, 0.0), "axis": (0.0, 0.0, 1.0)})
-        spheres.append({
-            "id": s_id,
-            "radius": round(r_val, 4),
-            "diameter": round(r_val * 2.0, 4),
-            "placement": placement,
-            "center": placement["origin"],
-            "is_face": (s_id in face_surface_ids) if face_surface_ids else True,
-        })
-
     circles: List[Dict[str, Any]] = []
-    for m in re.finditer(
-        r"#(\d+)\s*=\s*CIRCLE\s*\(\s*(?:\'[^\']*\'|\$)\s*,\s*#(\d+)\s*,\s*([-\d.eE+]+)\s*\)",
-        content,
-    ):
-        circ_id = m.group(1)
-        axis_id = m.group(2)
-        r_val = float(m.group(3))
-        placement = axis_placements.get(axis_id, {"origin": (0.0, 0.0, 0.0), "axis": (0.0, 0.0, 1.0)})
-        circles.append({
-            "id": circ_id,
-            "radius": round(r_val, 4),
-            "diameter": round(r_val * 2.0, 4),
-            "center": placement["origin"],
-            "axis": placement["axis"],
-        })
 
-    bbox = {"min": [0.0, 0.0, 0.0], "max": [0.0, 0.0, 0.0], "size": [0.0, 0.0, 0.0]}
+    for f_idx, face in enumerate(faces, start=1):
+        fid = str(f_idx)
+        gtype = face.geom_type
+
+        if gtype == GeomType.PLANE:
+            try:
+                c_pt = face.center(CenterOf.MASS)
+            except Exception:
+                c_pt = face.center()
+            n_dir = face.normal_at(c_pt)
+            origin = _xform_pt((float(c_pt.X), float(c_pt.Y), float(c_pt.Z)))
+            raw_axis = _xform_vec((float(n_dir.X), float(n_dir.Y), float(n_dir.Z)))
+            c_axis = _canon_vec(raw_axis)
+            offset = round(_dot(origin, c_axis), 4)
+            planes.append({
+                "id": fid,
+                "origin": origin,
+                "axis": tuple(round(v, 4) for v in raw_axis),
+                "canon_axis": tuple(round(v, 4) for v in c_axis),
+                "offset": offset,
+                "area": round(float(face.area), 4),
+                "is_face": True,
+            })
+            planes_by_normal[tuple(round(v, 3) for v in c_axis)].append(offset)
+            plane_face_records.append((face, c_axis, offset))
+
+        elif gtype == GeomType.CYLINDER:
+            adaptor = BRepAdaptor_Surface(face.wrapped, True)
+            cyl = adaptor.Cylinder()
+            radius = float(cyl.Radius())
+            diameter = round(radius * 2.0, 4)
+            loc_p = cyl.Location()
+            ax_d = cyl.Axis().Direction()
+            raw_ax_pt = (float(loc_p.X()), float(loc_p.Y()), float(loc_p.Z()))
+            raw_ax_dir = (float(ax_d.X()), float(ax_d.Y()), float(ax_d.Z()))
+
+            is_internal = True
+            try:
+                surf_pt = face.position_at(0.5, 0.5)
+                surf_norm = face.normal_at(surf_pt)
+                dv = (float(surf_pt.X) - raw_ax_pt[0], float(surf_pt.Y) - raw_ax_pt[1], float(surf_pt.Z) - raw_ax_pt[2])
+                proj_d = _dot(dv, raw_ax_dir)
+                rad_vec = (
+                    dv[0] - proj_d * raw_ax_dir[0],
+                    dv[1] - proj_d * raw_ax_dir[1],
+                    dv[2] - proj_d * raw_ax_dir[2],
+                )
+                is_internal = _dot((float(surf_norm.X), float(surf_norm.Y), float(surf_norm.Z)), rad_vec) < 0.0
+            except Exception:
+                is_internal = face.wrapped.Orientation() == TopAbs_REVERSED
+
+            origin = _xform_pt(raw_ax_pt)
+            raw_axis = _xform_vec(raw_ax_dir)
+            c_axis = _canon_vec(raw_axis)
+
+            face_verts = list(face.vertices())
+            ax_projs = [_dot(_xform_pt((float(v.X), float(v.Y), float(v.Z))), c_axis) for v in face_verts]
+            solid_projs = [_dot(pt, c_axis) for pt in transformed_pts]
+            cyl_ax_min = round(min(ax_projs), 4) if ax_projs else round(_dot(origin, c_axis), 4)
+            cyl_ax_max = round(max(ax_projs), 4) if ax_projs else round(_dot(origin, c_axis), 4)
+            depth = round(max(0.0, cyl_ax_max - cyl_ax_min), 4)
+
+            solid_ax_min = min(solid_projs) if solid_projs else cyl_ax_min
+            solid_ax_max = max(solid_projs) if solid_projs else cyl_ax_max
+            blind_bottom = cyl_ax_min > solid_ax_min + 0.5
+            blind_top = cyl_ax_max < solid_ax_max - 0.5
+            is_blind = bool(is_internal and (blind_bottom or blind_top))
+            floor_z = round(cyl_ax_min if blind_bottom else cyl_ax_max, 4) if is_blind else None
+
+            mid_ax = (cyl_ax_min + cyl_ax_max) * 0.5
+            orig_ax = _dot(origin, c_axis)
+            delta_ax = mid_ax - orig_ax
+            mid_center = (
+                round(origin[0] + delta_ax * c_axis[0], 4),
+                round(origin[1] + delta_ax * c_axis[1], 4),
+                round(origin[2] + delta_ax * c_axis[2], 4),
+            )
+
+            cylinders.append({
+                "id": fid,
+                "radius": round(radius, 4),
+                "diameter": diameter,
+                "center": mid_center,
+                "axis": tuple(round(v, 4) for v in raw_axis),
+                "canon_axis": tuple(round(v, 4) for v in c_axis),
+                "is_face": True,
+                "is_internal": is_internal,
+                "cylinder_polarity": "INTERNAL_BORE" if is_internal else "EXTERNAL_BOSS",
+                "axial_min": cyl_ax_min,
+                "axial_max": cyl_ax_max,
+                "depth": depth,
+                "is_blind": is_blind,
+                "floor_z": floor_z,
+            })
+
+        elif gtype == GeomType.CONE:
+            adaptor = BRepAdaptor_Surface(face.wrapped, True)
+            cone = adaptor.Cone()
+            r_val = float(cone.RefRadius())
+            ax_p = cone.Axis().Location()
+            ax_d = cone.Axis().Direction()
+            raw_ax_pt = (float(ax_p.X()), float(ax_p.Y()), float(ax_p.Z()))
+            raw_ax_dir = (float(ax_d.X()), float(ax_d.Y()), float(ax_d.Z()))
+            max_r = r_val
+            for v in face.vertices():
+                dv = (float(v.X) - raw_ax_pt[0], float(v.Y) - raw_ax_pt[1], float(v.Z) - raw_ax_pt[2])
+                proj_d = _dot(dv, raw_ax_dir)
+                rx = dv[0] - proj_d * raw_ax_dir[0]
+                ry = dv[1] - proj_d * raw_ax_dir[1]
+                rz = dv[2] - proj_d * raw_ax_dir[2]
+                r_cur = math.sqrt(rx * rx + ry * ry + rz * rz)
+                if r_cur > max_r:
+                    max_r = r_cur
+            angle_deg = round(math.degrees(abs(float(cone.SemiAngle()))), 3)
+            cones.append({
+                "id": fid,
+                "radius": round(max_r, 4),
+                "angle_deg": angle_deg,
+                "placement": {
+                    "origin": _xform_pt(raw_ax_pt),
+                    "axis": tuple(round(v, 4) for v in _xform_vec(raw_ax_dir)),
+                },
+                "is_face": True,
+            })
+
+        elif gtype == GeomType.TORUS:
+            adaptor = BRepAdaptor_Surface(face.wrapped, True)
+            tor = adaptor.Torus()
+            ax_p = tor.Location()
+            ax_d = tor.Axis().Direction()
+            toroids.append({
+                "id": fid,
+                "major_radius": round(float(tor.MajorRadius()), 4),
+                "minor_radius": round(float(tor.MinorRadius()), 4),
+                "placement": {
+                    "origin": _xform_pt((float(ax_p.X()), float(ax_p.Y()), float(ax_p.Z()))),
+                    "axis": tuple(round(v, 4) for v in _xform_vec((float(ax_d.X()), float(ax_d.Y()), float(ax_d.Z())))),
+                },
+                "is_face": True,
+            })
+
+        elif gtype == GeomType.SPHERE:
+            adaptor = BRepAdaptor_Surface(face.wrapped, True)
+            sph = adaptor.Sphere()
+            r_val = float(sph.Radius())
+            ax_p = sph.Location()
+            center = _xform_pt((float(ax_p.X()), float(ax_p.Y()), float(ax_p.Z())))
+            spheres.append({
+                "id": fid,
+                "radius": round(r_val, 4),
+                "diameter": round(r_val * 2.0, 4),
+                "placement": {
+                    "origin": center,
+                    "axis": (0.0, 0.0, 1.0),
+                },
+                "center": center,
+                "is_face": True,
+            })
+
+    for e_idx, edge in enumerate(edges, start=1):
+        if edge.geom_type == GeomType.CIRCLE:
+            curve = BRepAdaptor_Curve(edge.wrapped)
+            circ = curve.Circle()
+            r_val = float(circ.Radius())
+            loc_p = circ.Location()
+            ax_d = circ.Axis().Direction()
+            circles.append({
+                "id": str(e_idx),
+                "radius": round(r_val, 4),
+                "diameter": round(r_val * 2.0, 4),
+                "center": _xform_pt((float(loc_p.X()), float(loc_p.Y()), float(loc_p.Z()))),
+                "axis": tuple(round(v, 4) for v in _xform_vec((float(ax_d.X()), float(ax_d.Y()), float(ax_d.Z())))),
+            })
+
     linear_distances: List[Dict[str, Any]] = []
     rotational_diameters: List[float] = []
-
-    if points:
-        xs = [p[0] for p in points.values()]
-        ys = [p[1] for p in points.values()]
-        zs = [p[2] for p in points.values()]
-        size_x = round(max(xs) - min(xs), 4)
-        size_y = round(max(ys) - min(ys), 4)
-        size_z = round(max(zs) - min(zs), 4)
-
-        if size_y > min(size_x, size_z) + 0.05 or size_z > size_x + 0.05:
-            dims_with_axes = [
-                (size_x, (1.0, 0.0, 0.0)),
-                (size_y, (0.0, 1.0, 0.0)),
-                (size_z, (0.0, 0.0, 1.0)),
-            ]
-            dims_with_axes.sort(key=lambda item: item[0])
-            ey = dims_with_axes[0][1]
-            ex = dims_with_axes[2][1]
-            ez = _norm_vec(_cross(ex, ey))
-
-            for pid, pt in list(points.items()):
-                rx, ry, rz = _apply_rot(pt, ex, ey, ez)
-                points[pid] = (rx, ry, rz)
-
-            xs_r = [p[0] for p in points.values()]
-            ys_r = [p[1] for p in points.values()]
-            zs_r = [p[2] for p in points.values()]
-            shift_x = (min(xs_r) + max(xs_r)) / 2.0
-            shift_y = min(ys_r)
-            shift_z = (min(zs_r) + max(zs_r)) / 2.0
-
-            for pid, pt in list(points.items()):
-                points[pid] = (round(pt[0] - shift_x, 4), round(pt[1] - shift_y, 4), round(pt[2] - shift_z, 4))
-
-            def _xform_pt(p: Tuple[float, float, float]) -> Tuple[float, float, float]:
-                rx, ry, rz = _apply_rot((float(p[0]), float(p[1]), float(p[2])), ex, ey, ez)
-                return (round(rx - shift_x, 4), round(ry - shift_y, 4), round(rz - shift_z, 4))
-
-            def _xform_vec(v: Tuple[float, float, float]) -> Tuple[float, float, float]:
-                rx, ry, rz = _apply_rot((float(v[0]), float(v[1]), float(v[2])), ex, ey, ez)
-                return (round(rx, 4), round(ry, 4), round(rz, 4))
-
-            for c in cylinders:
-                c["center"] = _xform_pt(c["center"])
-                c["axis"] = _xform_vec(c["axis"])
-                c["canon_axis"] = _canon_vec(c["axis"])
-
-            planes_by_normal.clear()
-            for p in planes:
-                p["origin"] = _xform_pt(p["origin"])
-                p["axis"] = _xform_vec(p["axis"])
-                p["canon_axis"] = _canon_vec(p["axis"])
-                p["offset"] = round(_dot(p["origin"], p["canon_axis"]), 4)
-                planes_by_normal[tuple(round(v, 3) for v in p["canon_axis"])].append(p["offset"])
-
-            for cone in cones:
-                cone["placement"]["origin"] = _xform_pt(cone["placement"]["origin"])
-                cone["placement"]["axis"] = _xform_vec(cone["placement"]["axis"])
-
-            for tor in toroids:
-                tor["placement"]["origin"] = _xform_pt(tor["placement"]["origin"])
-                tor["placement"]["axis"] = _xform_vec(tor["placement"]["axis"])
-
-            for sph in spheres:
-                sph["placement"]["origin"] = _xform_pt(sph["placement"]["origin"])
-                sph["placement"]["axis"] = _xform_vec(sph["placement"]["axis"])
-                sph["center"] = sph["placement"]["origin"]
-
-            for circ in circles:
-                circ["center"] = _xform_pt(circ["center"])
-                circ["axis"] = _xform_vec(circ["axis"])
-
-            xs = [p[0] for p in points.values()]
-            ys = [p[1] for p in points.values()]
-            zs = [p[2] for p in points.values()]
-            size_x = round(max(xs) - min(xs), 4)
-            size_y = round(max(ys) - min(ys), 4)
-            size_z = round(max(zs) - min(zs), 4)
-
-        for c in cylinders:
-            if abs(c["canon_axis"][1]) >= 0.7:
-                c["axial_min"] = round(min(ys), 4)
-                c["axial_max"] = round(max(ys), 4)
-
-        bbox = {
-            "min": [round(min(xs), 3), round(min(ys), 3), round(min(zs), 3)],
-            "max": [round(max(xs), 3), round(max(ys), 3), round(max(zs), 3)],
-            "size": [size_x, size_y, size_z],
-        }
-        for axis_name, sz in [("X", size_x), ("Y", size_y), ("Z", size_z)]:
-            linear_distances.append({
-                "value": sz,
-                "type": "BBOX_SPAN",
-                "axis": axis_name,
-            })
-            rotational_diameters.append(sz)
+    for axis_name, sz in [("X", size_x), ("Y", size_y), ("Z", size_z)]:
+        linear_distances.append({
+            "value": sz,
+            "type": "BBOX_SPAN",
+            "axis": axis_name,
+        })
+        rotational_diameters.append(sz)
 
     for n_vec, offs in planes_by_normal.items():
         uniq_offs = sorted(set(offs))
@@ -1064,13 +1163,27 @@ def parse_step_file(step_path: str) -> Dict[str, Any]:
                         "offset2": uniq_offs[j],
                     })
 
+    for i in range(len(plane_face_records)):
+        fa, na, oa = plane_face_records[i]
+        for j in range(i + 1, len(plane_face_records)):
+            fb, nb, ob = plane_face_records[j]
+            if abs(_dot(na, nb)) > 0.999:
+                exact_dist = round(float(fa.distance_to(fb)), 4)
+                if exact_dist > 0.001:
+                    linear_distances.append({
+                        "value": exact_dist,
+                        "type": "PLANE_PAIR",
+                        "normal": tuple(round(v, 3) for v in na),
+                        "offset1": oa,
+                        "offset2": ob,
+                    })
+
     for c in cylinders:
         c_origin = c["center"]
         c_axis = c["canon_axis"]
         for p in planes:
             p_axis = p["canon_axis"]
-            dot_axes = abs(_dot(c_axis, p_axis))
-            if dot_axes < 0.05:
+            if abs(_dot(c_axis, p_axis)) < 0.05:
                 dist = round(abs(_dot(c_origin, p_axis) - p["offset"]), 4)
                 if dist > 0.001:
                     linear_distances.append({
@@ -1111,6 +1224,7 @@ def parse_step_file(step_path: str) -> Dict[str, Any]:
 
     return {
         "success": True,
+        "kernel": "build123d + OpenCASCADE 8.0 (OCP)",
         "filename": os.path.basename(step_path),
         "bbox": bbox,
         "cylinders": cylinders,
@@ -1121,7 +1235,7 @@ def parse_step_file(step_path: str) -> Dict[str, Any]:
         "circles": circles,
         "linear_distances": linear_distances,
         "rotational_diameters": rotational_diameters,
-        "total_points": len(points),
+        "total_points": len(vertices),
         "total_cylinders": len(cylinders),
         "total_planes": len(planes),
         "total_cones": len(cones),
@@ -1734,75 +1848,11 @@ def verify_dimensions_against_step(
 
 
 def extract_cad_metadata(step_path: str) -> Dict[str, Any]:
-    if OCP_AVAILABLE:
-        try:
-            ocp_res = extract_cad_metadata_ocp(step_path)
-            if ocp_res.get("success") and ocp_res.get("vertex_count", 0) > 0:
-                return ocp_res
-        except Exception:
-            pass
-
-    step_data = parse_step_file(step_path)
-    if not step_data.get("success"):
-        return {"success": False, "error": step_data.get("error")}
-
-    features: List[Dict[str, Any]] = []
-
-    for c in step_data.get("cylinders", []):
-        dia = round(c["diameter"], 4)
-        c_id = f"DELIK_Ø{dia:.2f}_{c['id']}"
-        features.append({
-            "id": c_id,
-            "feature_type": "INTERNAL_CYLINDER",
-            "nominal_dimension": dia,
-            "center": [round(v, 4) for v in c["center"]],
-            "normal": [round(v, 4) for v in c["axis"]],
-            "area_or_length": round(c["radius"] * 2 * math.pi, 3),
-        })
-
-    for p in step_data.get("planes", []):
-        p_id = f"DUZLEM_{p['id']}"
-        features.append({
-            "id": p_id,
-            "feature_type": "PLANE",
-            "nominal_dimension": round(abs(p["offset"]), 4),
-            "center": [round(v, 4) for v in p["origin"]],
-            "normal": [round(v, 4) for v in p["axis"]],
-            "area_or_length": 0.0,
-        })
-
-    for cone in step_data.get("cones", []):
-        cone_id = f"KONIK_{cone['id']}"
-        features.append({
-            "id": cone_id,
-            "feature_type": "CONE",
-            "nominal_dimension": round(cone["radius"] * 2.0, 4),
-            "center": [round(v, 4) for v in cone["placement"]["origin"]],
-            "normal": [round(v, 4) for v in cone["placement"]["axis"]],
-            "area_or_length": cone["angle_deg"],
-        })
-
-    stat = os.stat(step_path)
-    file_size = stat.st_size
-    filename = os.path.basename(step_path)
-
-    fallback_dict = {
-        "success": True,
-        "kernel": "Regex / Parser Fallback",
-        "model_name": filename,
-        "file_path": os.path.abspath(step_path),
-        "file_format": "step",
-        "file_size_bytes": file_size,
-        "vertex_count": step_data.get("total_points", 0),
-        "triangle_count": 0,
-        "bbox": step_data.get("bbox", {"min": [0.0, 0.0, 0.0], "max": [0.0, 0.0, 0.0], "size": [0.0, 0.0, 0.0]}),
-        "features": features,
-    }
-    if extract_pmi_schema_payload:
-        pmi_data = extract_pmi_schema_payload(step_path)
-        if pmi_data:
-            fallback_dict["pmi"] = pmi_data
-    return fallback_dict
+    if not os.path.exists(step_path):
+        return {"success": False, "error": f"STEP dosyası bulunamadı: {step_path}"}
+    if not OCP_AVAILABLE or not BUILD123D_AVAILABLE:
+        return {"success": False, "error": "build123d / OpenCASCADE (OCP) B-Rep çekirdeği kurulu değil."}
+    return extract_cad_metadata_ocp(step_path)
 
 
 def verify_reconstructed_surface(feature: Dict[str, Any]) -> bool:

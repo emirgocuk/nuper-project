@@ -1,11 +1,45 @@
 import base64
+import importlib.util
+import io
 import json
 import os
 import re
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+CROP_VLM_SYSTEM_PROMPT = """You are a metrology CMM expert verifying a high-resolution cropped region of an engineering drawing.
+Identify the exact text, dimension type, nominal, tolerances, and whether it is a parenthesized reference dimension like (53,9) or a standard/thread note like ASME B1.13M.
+Return pure JSON only:
+{
+  "raw_text": "string",
+  "type": "DIAMETER | RADIUS | LINEAR | THREAD | GDT | REFERENCE | STANDARD_NOTE | TITLE_BLOCK",
+  "nominal": 0.0,
+  "upper_tol": "",
+  "lower_tol": "",
+  "is_reference": false,
+  "is_standard_note": false,
+  "thread_spec": "",
+  "gdt": ""
+}"""
+
+
+def get_ocr_vlm_backend_status() -> Dict[str, Any]:
+    torch_cuda = False
+    if importlib.util.find_spec("torch") is not None:
+        try:
+            import torch
+            torch_cuda = bool(torch.cuda.is_available())
+        except Exception:
+            torch_cuda = False
+    return {
+        "docling": importlib.util.find_spec("docling") is not None,
+        "edocr2": importlib.util.find_spec("edocr2") is not None,
+        "paddleocr_vl": importlib.util.find_spec("paddleocr") is not None or importlib.util.find_spec("transformers") is not None,
+        "rapidocr": importlib.util.find_spec("rapidocr_onnxruntime") is not None or importlib.util.find_spec("rapidocr") is not None,
+        "torch_cuda": torch_cuda,
+    }
 
 VLM_SYSTEM_PROMPT = """You are a metrology CMM expert analyzing an engineering technical drawing.
 Extract all dimensions, tolerances, datums, and title block info as strict JSON.
@@ -109,6 +143,8 @@ def query_ollama_tags(ollama_url: str = "http://localhost:11434", timeout_s: flo
 
 def select_best_vision_model(available_models: List[str]) -> Optional[str]:
     priority_keywords = [
+        "qwen2.5vl:7b",
+        "qwen2.5-vl:7b",
         "moondream",
         "qwen2.5vl:3b",
         "qwen2.5vl",
@@ -465,4 +501,315 @@ def run_local_or_hybrid_ai_extraction(
         },
         "datums": [str(d) for d in datums if str(d).strip()],
         "dimensions": normalized_dims
+    }
+
+
+def render_pdf_crop_to_base64(
+    pdf_path: str,
+    bbox: Sequence[float],
+    page_num: int = 1,
+    dpi: int = 300,
+    pad_pt: float = 6.0,
+) -> Optional[Tuple[str, int, int]]:
+    if not pdf_path or not os.path.exists(pdf_path) or len(bbox) < 4:
+        return None
+    try:
+        import pymupdf
+        doc = pymupdf.open(pdf_path)
+    except Exception:
+        return None
+
+    try:
+        if page_num < 1 or page_num > len(doc):
+            return None
+        page = doc[page_num - 1]
+        rect = page.rect
+        x0 = max(rect.x0, float(bbox[0]) - pad_pt)
+        y0 = max(rect.y0, float(bbox[1]) - pad_pt)
+        x1 = min(rect.x1, float(bbox[2]) + pad_pt)
+        y1 = min(rect.y1, float(bbox[3]) + pad_pt)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        clip_rect = pymupdf.Rect(x0, y0, x1, y1)
+        pix = page.get_pixmap(dpi=dpi, clip=clip_rect)
+        b64 = base64.b64encode(pix.tobytes("png")).decode("utf-8")
+        return b64, pix.width, pix.height
+    except Exception:
+        return None
+    finally:
+        doc.close()
+
+
+def parse_engineering_crop_context(raw_text: str) -> Dict[str, Any]:
+    raw_stripped = re.sub(r"(?<=\d),(?=\d)", ".", (raw_text or "").strip())
+    is_standard_note = bool(
+        re.search(
+            r"\b(ASME\s*B[\d\.M]+|ISO\s*\d+|DIN\s*\d+|ASTM\s*[A-Z\d]+|MIL-STD[-\d]+)\b",
+            raw_stripped,
+            re.I,
+        )
+    )
+    if is_standard_note:
+        norm = raw_stripped
+    else:
+        cleaned = sanitize_engineering_ocr_tokens(raw_stripped)
+        norm = re.sub(r"(?<=\d),(?=\d)", ".", cleaned).strip()
+
+    is_reference = bool(re.match(r"^\(\s*[^()]+\s*\)$", norm))
+
+    inner = norm[1:-1].strip() if is_reference else norm
+    upper_tol = ""
+    lower_tol = ""
+
+    pm_m = re.search(r"±\s*([0-9]+(?:\.[0-9]+)?)", inner)
+    if pm_m:
+        tol_v = pm_m.group(1)
+        upper_tol = f"+{tol_v}"
+        lower_tol = f"-{tol_v}"
+    else:
+        asym_m = re.search(r"([+\-]\s*[0-9]+(?:\.[0-9]+)?)\s*/\s*([+\-]?\s*[0-9]+(?:\.[0-9]+)?)", inner)
+        if asym_m:
+            upper_tol = asym_m.group(1).replace(" ", "")
+            lower_tol = asym_m.group(2).replace(" ", "")
+
+    nominal = 0.0
+    if not is_standard_note:
+        nom_m = re.search(r"(?:[Ø\u00d8R]|M)?\s*([0-9]+(?:\.[0-9]+)?)", inner)
+        if nom_m:
+            try:
+                nominal = float(nom_m.group(1))
+            except ValueError:
+                nominal = 0.0
+
+    thread_spec = ""
+    thread_m = re.search(r"\b(M\s*\d+(?:\.\d+)?(?:\s*[xX]\s*\d+(?:\.\d+)?)?(?:-\d+[gGhH])?|#\d+-\d+\s*UN[CF])\b", inner)
+
+    if is_standard_note:
+        dim_type = "STANDARD_NOTE"
+    elif is_reference:
+        dim_type = "REFERENCE"
+    elif thread_m:
+        dim_type = "THREAD"
+        thread_spec = thread_m.group(1)
+    elif "Ø" in inner or "\u00d8" in inner or "DIA" in inner.upper():
+        dim_type = "DIAMETER"
+    elif re.search(r"\bR\s*[0-9]", inner):
+        dim_type = "RADIUS"
+    elif any(sym in inner for sym in ("⌖", "⊥", "∥", "▱", "⌒", "◎")):
+        dim_type = "GDT"
+    else:
+        dim_type = "LINEAR"
+
+    return {
+        "raw_text": raw_text,
+        "normalized_text": norm,
+        "type": dim_type,
+        "nominal": nominal,
+        "upper_tol": upper_tol,
+        "lower_tol": lower_tol,
+        "is_reference": is_reference,
+        "is_standard_note": is_standard_note,
+        "thread_spec": thread_spec,
+    }
+
+
+def call_ollama_crop_vision(
+    b64_image: str,
+    model: str,
+    ollama_url: str = "http://localhost:11434",
+    timeout_s: float = 3.5,
+) -> Optional[Dict[str, Any]]:
+    endpoint = f"{ollama_url.rstrip('/')}/api/generate"
+    payload = {
+        "model": model,
+        "prompt": CROP_VLM_SYSTEM_PROMPT,
+        "images": [b64_image],
+        "stream": False,
+        "format": "json",
+        "options": {"temperature": 0.0, "num_predict": 256},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(endpoint, data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+            return parse_json_safely(raw.get("response", ""))
+    except Exception:
+        return None
+
+
+def verify_cropped_regions_with_vlm(
+    pdf_path: str,
+    crop_bboxes: List[List[float]],
+    title_block_bbox: Optional[List[float]] = None,
+    page_num: int = 1,
+    dpi: int = 300,
+    ollama_url: Optional[str] = None,
+    max_crops: int = 12,
+    timeout_per_crop_s: float = 3.5,
+) -> Dict[str, Any]:
+    host = ollama_url or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+    available = query_ollama_tags(host, timeout_s=0.4)
+    model = select_best_vision_model(available)
+
+    verified_crops: List[Dict[str, Any]] = []
+    reference_dimensions: List[Dict[str, Any]] = []
+    standard_notes: List[Dict[str, Any]] = []
+    title_block_result: Dict[str, Any] = {}
+
+    if not model:
+        return {
+            "success": False,
+            "engine": "none",
+            "verified_crops": verified_crops,
+            "reference_dimensions": reference_dimensions,
+            "standard_notes": standard_notes,
+            "title_block": title_block_result,
+        }
+
+    if title_block_bbox and len(title_block_bbox) >= 4:
+        tb_crop = render_pdf_crop_to_base64(pdf_path, title_block_bbox, page_num=page_num, dpi=dpi)
+        if tb_crop:
+            tb_res = call_ollama_crop_vision(tb_crop[0], model=model, ollama_url=host, timeout_s=timeout_per_crop_s)
+            if isinstance(tb_res, dict):
+                title_block_result = tb_res
+
+    for bbox in crop_bboxes[:max_crops]:
+        rendered = render_pdf_crop_to_base64(pdf_path, bbox, page_num=page_num, dpi=dpi)
+        if not rendered:
+            continue
+        raw_res = call_ollama_crop_vision(rendered[0], model=model, ollama_url=host, timeout_s=timeout_per_crop_s)
+        if not isinstance(raw_res, dict):
+            continue
+        raw_txt = str(raw_res.get("raw_text") or "").strip()
+        ctx = parse_engineering_crop_context(raw_txt) if raw_txt else {}
+
+        is_ref = bool(raw_res.get("is_reference")) or bool(ctx.get("is_reference"))
+        is_std = bool(raw_res.get("is_standard_note")) or bool(ctx.get("is_standard_note"))
+        nominal_val = ctx.get("nominal") or raw_res.get("nominal") or 0.0
+        try:
+            nominal_f = float(nominal_val)
+        except (TypeError, ValueError):
+            nominal_f = 0.0
+
+        item = {
+            "bbox": [round(float(c), 2) for c in bbox[:4]],
+            "raw_text": raw_txt,
+            "normalized_text": ctx.get("normalized_text", raw_txt),
+            "type": ctx.get("type") or str(raw_res.get("type") or "LINEAR").upper(),
+            "nominal": nominal_f,
+            "upper_tol": ctx.get("upper_tol") or str(raw_res.get("upper_tol") or ""),
+            "lower_tol": ctx.get("lower_tol") or str(raw_res.get("lower_tol") or ""),
+            "is_reference": is_ref,
+            "is_standard_note": is_std,
+            "thread_spec": ctx.get("thread_spec") or str(raw_res.get("thread_spec") or ""),
+            "gdt": str(raw_res.get("gdt") or ""),
+        }
+        if is_std:
+            standard_notes.append(item)
+        elif is_ref:
+            reference_dimensions.append(item)
+        else:
+            verified_crops.append(item)
+
+    return {
+        "success": True,
+        "engine": f"ollama_{model}",
+        "verified_crops": verified_crops,
+        "reference_dimensions": reference_dimensions,
+        "standard_notes": standard_notes,
+        "title_block": title_block_result,
+    }
+
+
+def run_paddleocr_vl_on_image(
+    image_bytes: bytes,
+    model_id: str = "PaddlePaddle/PaddleOCR-VL",
+    allow_download: bool = False,
+) -> Optional[Dict[str, Any]]:
+    if not image_bytes:
+        return None
+
+    if importlib.util.find_spec("paddleocr") is not None:
+        try:
+            import numpy as np
+            from PIL import Image
+            import paddleocr
+
+            if hasattr(paddleocr, "PaddleOCRVL"):
+                pipeline = paddleocr.PaddleOCRVL()
+                img = np.array(Image.open(io.BytesIO(image_bytes)).convert("RGB"))
+                out = pipeline.predict(img)
+                texts = [str(r) for r in (out or []) if str(r).strip()]
+                raw_txt = " ".join(texts).strip()
+                if raw_txt:
+                    return {
+                        "raw_text": raw_txt,
+                        "text": sanitize_engineering_ocr_tokens(raw_txt),
+                        "engine": "paddleocr_vl",
+                        "confidence": 0.96,
+                    }
+        except Exception:
+            pass
+
+    if importlib.util.find_spec("transformers") is not None and importlib.util.find_spec("torch") is not None:
+        try:
+            import torch
+            from PIL import Image
+            from transformers import AutoModelForImageTextToText, AutoProcessor
+
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            processor = AutoProcessor.from_pretrained(model_id, local_files_only=not allow_download)
+            model = AutoModelForImageTextToText.from_pretrained(
+                model_id,
+                local_files_only=not allow_download,
+            ).to(device)
+            image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+            inputs = processor(images=image, text="OCR:", return_tensors="pt").to(device)
+            generated_ids = model.generate(**inputs, max_new_tokens=64)
+            raw_txt = processor.batch_decode(generated_ids, skip_special_tokens=True)[0].strip()
+            if raw_txt:
+                return {
+                    "raw_text": raw_txt,
+                    "text": sanitize_engineering_ocr_tokens(raw_txt),
+                    "engine": "paddleocr_vl",
+                    "confidence": 0.95,
+                }
+        except Exception:
+            return None
+    return None
+
+
+def run_crop_ocr_with_fallback(
+    image_bytes: bytes,
+    allow_download: bool = False,
+) -> Dict[str, Any]:
+    paddle_res = run_paddleocr_vl_on_image(image_bytes, allow_download=allow_download)
+    if paddle_res and paddle_res.get("text"):
+        return paddle_res
+
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        ocr = RapidOCR()
+        res, _ = ocr(image_bytes)
+        if res:
+            raw_parts = [str(item[1]).strip() for item in res if len(item) >= 2 and str(item[1]).strip()]
+            scores = [float(item[2]) for item in res if len(item) >= 3 and isinstance(item[2], (int, float))]
+            raw_txt = " ".join(raw_parts).strip()
+            clean_txt = sanitize_engineering_ocr_tokens(raw_txt.replace("\ufffd", "±").replace("@", "Ø"))
+            avg_conf = round(sum(scores) / len(scores), 4) if scores else 0.85
+            return {
+                "raw_text": raw_txt,
+                "text": clean_txt,
+                "engine": "rapidocr",
+                "confidence": avg_conf,
+            }
+    except Exception:
+        pass
+
+    return {
+        "raw_text": "",
+        "text": "",
+        "engine": "none",
+        "confidence": 0.0,
     }

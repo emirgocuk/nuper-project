@@ -1,6 +1,11 @@
+import importlib.util
 import math
+import os
 import re
 from typing import List, Dict, Any, Optional, Tuple, Sequence
+
+DOCLING_AVAILABLE = importlib.util.find_spec("docling") is not None
+_DOCLING_CONVERTER_CACHE: Optional[Any] = None
 
 
 def get_point_coords(pt: Any) -> Tuple[float, float]:
@@ -1134,11 +1139,93 @@ def _merge_overlapping_regions(regions: List[List[float]]) -> List[List[float]]:
     return merged
 
 
+def convert_docling_bbox_to_top_left(
+    l: float,
+    t: float,
+    r: float,
+    b: float,
+    coord_origin: str,
+    page_height: float,
+) -> List[float]:
+    origin = str(coord_origin or "BOTTOMLEFT").upper()
+    if "BOTTOMLEFT" in origin:
+        y0 = page_height - max(float(t), float(b))
+        y1 = page_height - min(float(t), float(b))
+    else:
+        y0 = min(float(t), float(b))
+        y1 = max(float(t), float(b))
+    return [
+        round(min(float(l), float(r)), 2),
+        round(max(0.0, y0), 2),
+        round(max(float(l), float(r)), 2),
+        round(min(float(page_height), y1), 2),
+    ]
+
+
+def detect_table_regions_docling(
+    pdf_path: str,
+    page_num: int = 1,
+    page_height: Optional[float] = None,
+) -> List[List[float]]:
+    global _DOCLING_CONVERTER_CACHE
+    if not DOCLING_AVAILABLE or not pdf_path or not os.path.exists(pdf_path):
+        return []
+    try:
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import PdfPipelineOptions
+        from docling.document_converter import DocumentConverter, PdfFormatOption
+
+        if _DOCLING_CONVERTER_CACHE is None:
+            opts = PdfPipelineOptions(do_ocr=False, do_table_structure=True)
+            _DOCLING_CONVERTER_CACHE = DocumentConverter(
+                format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}
+            )
+
+        result = _DOCLING_CONVERTER_CACHE.convert(pdf_path)
+        doc = getattr(result, "document", None)
+        if doc is None:
+            return []
+
+        resolved_h = page_height
+        if resolved_h is None:
+            pages_map = getattr(doc, "pages", None) or {}
+            page_obj = pages_map.get(page_num)
+            if page_obj is not None and getattr(page_obj, "size", None) is not None:
+                resolved_h = float(page_obj.size.height)
+        if not resolved_h or resolved_h <= 0.0:
+            resolved_h = 842.0
+
+        regions: List[List[float]] = []
+        for tbl in getattr(doc, "tables", None) or []:
+            for prov in getattr(tbl, "prov", None) or []:
+                if getattr(prov, "page_no", None) != page_num:
+                    continue
+                bbox = getattr(prov, "bbox", None)
+                if bbox is None:
+                    continue
+                regions.append(
+                    convert_docling_bbox_to_top_left(
+                        bbox.l,
+                        bbox.t,
+                        bbox.r,
+                        bbox.b,
+                        getattr(bbox, "coord_origin", "BOTTOMLEFT"),
+                        resolved_h,
+                    )
+                )
+        return regions
+    except Exception:
+        return []
+
+
 def detect_table_regions(
     drawings: List[Dict[str, Any]],
     text_spans: List[Dict[str, Any]],
     page_w: float,
     page_h: float,
+    pdf_path: Optional[str] = None,
+    page_num: int = 1,
+    use_docling: bool = False,
 ) -> List[List[float]]:
     max_area = max(page_w * page_h, 1.0) * 0.55
     cell_rects: List[List[float]] = []
@@ -1286,6 +1373,9 @@ def detect_table_regions(
                         max_row_y = max(max_row_y, float(sb[3]))
                 if (rx1 - rx0) * (max_row_y - ry0) < max_area:
                     regions.append([rx0, ry0, rx1, max_row_y + 4.0])
+
+    if (use_docling or os.environ.get("NUPER_ENABLE_DOCLING_TABLES") == "1") and pdf_path:
+        regions.extend(detect_table_regions_docling(pdf_path, page_num=page_num, page_height=page_h))
 
     return _merge_overlapping_regions(regions)
 

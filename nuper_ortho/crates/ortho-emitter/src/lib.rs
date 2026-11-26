@@ -2,6 +2,7 @@ pub mod audit;
 pub mod benchmark;
 pub mod calypso;
 pub mod closed_loop;
+pub mod qif;
 pub mod template_engine;
 pub mod wenzel;
 
@@ -25,6 +26,7 @@ pub use closed_loop::{
     ClosedLoopEngine, ClosedLoopError, CncControllerType, FeatureDeviation, SpcAnalysisResult,
     ToolCompensationMapping,
 };
+pub use qif::{QifEmitter, QifError};
 pub use template_engine::{TemplateContextData, TemplateEngine, ThermalConfig};
 pub use wenzel::{WenzelEmitter, WenzelError};
 

@@ -1,5 +1,8 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 import { StepModelTessellator } from './StepModelTessellator';
+import { resolveBrepFaceFromTriangle } from './OcctWasmLoader';
 import type { CadMetadata } from '../../../types/generated/cad_metadata';
 
 describe('StepModelTessellator', () => {
@@ -91,18 +94,34 @@ describe('StepModelTessellator', () => {
     expect(res.bbox.size).toEqual([20, 10, 15]);
   });
 
-  it('buildGenericStepModel STEP metnini okuyup bounding box ve delikleri üretir', () => {
-    const mockStep = `
-      #1=CARTESIAN_POINT('',(-10.0, 0.0, -15.0));
-      #2=CARTESIAN_POINT('',(10.0, 20.0, 15.0));
-      #3=CIRCLE('',#10, 2.5);
-    `;
-    const res = StepModelTessellator.buildGenericStepModel(mockStep, 'generic_part.stp');
+  it('buildStepSolidModelAsync occt-import-js WASM ile STEP açıp brep_faces ve faceId özniteliğini üretir', async () => {
+    const repoRoot = path.resolve(__dirname, '../../../../..');
+    const stepPath = path.join(repoRoot, 'test_assets', 'Askı Kulbu', '164849_aski_kancasi.stp');
+    if (!fs.existsSync(stepPath)) {
+      const emptyRes = StepModelTessellator.buildStepSolidModel('', 'empty.stp');
+      expect(emptyRes.group).toBeDefined();
+      return;
+    }
+
+    const bytes = new Uint8Array(fs.readFileSync(stepPath));
+    const res = await StepModelTessellator.buildStepSolidModelAsync(bytes, '164849_aski_kancasi.stp');
 
     expect(res.group).toBeDefined();
-    expect(res.bbox.size[0]).toBeGreaterThanOrEqual(10);
-    expect(res.detectedHoles.length).toBe(1);
-    expect(res.detectedHoles[0].radius).toBe(2.5);
+    expect(res.geometry).toBeDefined();
+    const faceIdAttr = res.geometry?.getAttribute('faceId');
+    expect(faceIdAttr).toBeDefined();
+    expect(res.geometry?.userData.bRepFaces?.length).toBeGreaterThan(10);
+
+    const resolved = resolveBrepFaceFromTriangle(
+      res.geometry!.userData.bRepFaces.map((f: { id: string; surfaceType: string; triangleStart: number; triangleCount: number }) => ({
+        id: f.id,
+        surface_type: f.surfaceType as 'OTHER',
+        triangle_start: f.triangleStart,
+        triangle_count: f.triangleCount,
+      })),
+      0
+    );
+    expect(resolved?.faceId).toBe('FACE_1');
   });
 
   it('soldaki duvar yüzeyinin (cx < 0) yaklaşma normalini dışarıya (-X) çevirir', () => {

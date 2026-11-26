@@ -32,7 +32,8 @@
   "author": "Nuper Ortho Team",
   "license": "Proprietary",
   "dependencies": {
-    "electron": "^44.4.5"
+    "electron": "^44.4.5",
+    "occt-import-js": "^0.0.23"
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",

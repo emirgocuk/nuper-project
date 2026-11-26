@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { StepModelTessellator, type TessellatedModelResult } from './StepModelTessellator';
+import { parseStepBufferWithOcctWasm } from './OcctWasmLoader';
 import { SetupPrep, type BoundingBoxEnvelope, type CadFeatureInput } from './SetupPrep';
 import type { CadMetadata } from '../../../types/generated/cad_metadata';
 
@@ -436,6 +437,38 @@ export function applyStepModelToScene(filename: string, stepText = '', metadata?
   return tess;
 }
 
+export async function applyStepModelToSceneAsync(
+  filename: string,
+  stepInput: string | Uint8Array = '',
+  metadata?: CadMetadata
+): Promise<TessellatedModelResult> {
+  let resolvedMeta = metadata;
+  const hasInput =
+    typeof stepInput === 'string' ? stepInput.trim().length > 0 : stepInput.byteLength > 0;
+  if (!resolvedMeta?.mesh?.positions_b64 && hasInput) {
+    try {
+      const wasmMeta = await parseStepBufferWithOcctWasm(stepInput, filename);
+      resolvedMeta = resolvedMeta
+        ? {
+            ...resolvedMeta,
+            mesh: wasmMeta.mesh,
+            vertex_count: wasmMeta.vertex_count,
+            triangle_count: wasmMeta.triangle_count,
+            bbox: resolvedMeta.bbox?.size?.some((v) => v > 0) ? resolvedMeta.bbox : wasmMeta.bbox,
+            kernel: resolvedMeta.kernel || wasmMeta.kernel,
+          }
+        : wasmMeta;
+    } catch {
+      // WASM fallback failed; continue with available metadata
+    }
+  }
+  return applyStepModelToScene(
+    filename,
+    typeof stepInput === 'string' ? stepInput : '',
+    resolvedMeta
+  );
+}
+
 export async function safeTriggerCadImport(): Promise<void> {
   if (isCadImporting) return;
   isCadImporting = true;
@@ -468,7 +501,9 @@ export async function safeTriggerCadImport(): Promise<void> {
           cachedCadMetadata = res.metadata;
           cachedCadFilename = res.name;
         }
-        const tess = applyStepModelToScene(res.name, res.dataText || '', res.metadata);
+        const tess = res.metadata?.mesh?.positions_b64
+          ? applyStepModelToScene(res.name, res.dataText || '', res.metadata)
+          : await applyStepModelToSceneAsync(res.name, res.dataText || '', res.metadata);
 
         if (typeof win.handleCadData === 'function') {
           win.handleCadData(res);
@@ -536,7 +571,7 @@ export function installCadImportInterceptor(): void {
   win.applyStepModelToScene = applyStepModelToScene;
 
   win.build3DModelFromStep = (stepText: string, filename: string) => {
-    applyStepModelToScene(filename, stepText, cachedCadMetadata);
+    void applyStepModelToSceneAsync(filename, stepText, cachedCadMetadata);
   };
 
   win.generateDynamicProbeTrajectory = () => {
@@ -728,7 +763,7 @@ export function installCadImportInterceptor(): void {
             const reader = new FileReader();
             reader.onload = (ev) => {
               const text = (ev.target?.result as string) || '';
-              applyStepModelToScene(file.name, text);
+              void applyStepModelToSceneAsync(file.name, text);
             };
             reader.readAsText(file);
           }
