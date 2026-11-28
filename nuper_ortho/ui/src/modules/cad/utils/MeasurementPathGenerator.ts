@@ -154,7 +154,104 @@ export function computeSegmentTrapezoidalDuration(dist: number, feedRate: number
   return 2.0 * Math.sqrt(dist / accel);
 }
 
+export function resolveSidePh10Angle(approachDir: [number, number, number], isYAxis: boolean): PH10Angle {
+  const mappedApproach: [number, number, number] = isYAxis
+    ? [approachDir[0], -approachDir[2], approachDir[1]]
+    : approachDir;
+  const best = Ph10Kinematics.findBestAngle(mappedApproach).angle;
+  return {
+    aDeg: best.aDeg,
+    bDeg: best.bDeg,
+    direction: approachDir,
+    label: best.label,
+  };
+}
+
 export class MeasurementPathGenerator {
+  public static fromCertifiedPythonPlan(
+    pyPlan: {
+      operation?: 'OP10' | 'OP20';
+      bbox_cmm?: { min: [number, number, number]; max: [number, number, number] };
+      safe_index_z?: number;
+      waypoints?: Array<{
+        sub_phase?: string;
+        position: [number, number, number];
+        ph10_angle?: string;
+        feature_id?: number;
+        balloon?: string;
+        feed_rate?: number;
+      }>;
+    }
+  ): GeneratedMeasurementPlan {
+    const rawWps = pyPlan.waypoints ?? [];
+    const maxZ = pyPlan.bbox_cmm?.max?.[2] ?? 50;
+    const zClearance = parseFloat((maxZ + 25.0).toFixed(2));
+    const allWaypoints: ExtendedWaypoint[] = [];
+    const featureMap = new Map<number, FeatureMeasurementPath>();
+    let rotations = 0;
+    let prevAngle = '';
+
+    for (const wp of rawWps) {
+      const subPhase = wp.sub_phase ?? 'SAFE_TRAVERSE';
+      const angleStr = wp.ph10_angle ?? 'A0B0';
+      if (prevAngle && angleStr !== prevAngle) rotations++;
+      prevAngle = angleStr;
+
+      const phase: ProbePhase =
+        subPhase === 'TOUCH' ? 'TOUCH' : subPhase.startsWith('RETRACT') ? 'RETRACT' : subPhase === 'HOME' ? 'IDLE' : 'TRAVERSE';
+
+      const extWp: ExtendedWaypoint = {
+        position: new THREE.Vector3(wp.position[0], wp.position[1], wp.position[2]),
+        phase,
+        featureId: wp.feature_id,
+        balloon: wp.balloon,
+        ph10Label: angleStr,
+        subPhase,
+        feedRate: wp.feed_rate ?? 100.0,
+      };
+      allWaypoints.push(extWp);
+
+      if (wp.feature_id !== undefined) {
+        let fp = featureMap.get(wp.feature_id);
+        if (!fp) {
+          fp = {
+            featureId: wp.feature_id,
+            balloon: wp.balloon ?? `#${wp.feature_id}`,
+            ph10Angle: { aDeg: 0, bDeg: 0, direction: [0, 0, -1], label: angleStr },
+            touchPoints: [],
+            waypoints: [],
+          };
+          featureMap.set(wp.feature_id, fp);
+        }
+        fp.waypoints.push(extWp);
+        if (subPhase === 'TOUCH') {
+          fp.touchPoints.push({
+            position: [...wp.position],
+            normal: [0, 0, 1],
+            ph10Label: angleStr,
+          });
+        }
+      }
+    }
+
+    let totalDist = 0;
+    for (let i = 0; i < allWaypoints.length - 1; i++) {
+      totalDist += allWaypoints[i].position.distanceTo(allWaypoints[i + 1].position);
+    }
+
+    return {
+      operation: pyPlan.operation ?? 'OP10',
+      zClearance,
+      safeIndexZ: pyPlan.safe_index_z ?? zClearance + 40,
+      featurePaths: Array.from(featureMap.values()),
+      allWaypoints,
+      totalDistanceMm: parseFloat(totalDist.toFixed(2)),
+      estimatedDurationSec: parseFloat((totalDist / 80.0 + rotations * 2.5).toFixed(1)),
+      probeHeadRotations: rotations,
+      stylusRecommendations: [],
+    };
+  }
+
   public static generatePlan(
     features: PathFeatureInput[],
     bbox: { min: [number, number, number]; max: [number, number, number] },
@@ -498,9 +595,6 @@ export class MeasurementPathGenerator {
         feat.type === 'THREAD' ||
         /delik|hole|bore|m[0-9]|diş|thread/i.test(feat.type_label ?? '');
 
-      const rawCountMatch = feat.type_label?.match(/([2-9]|1[0-9])x/i) || feat.nominal_str?.match(/([2-9]|1[0-9])x/i);
-      const expectedCount = rawCountMatch ? parseInt(rawCountMatch[1], 10) : (feat.cad_instances?.length || 1);
-
       let instances: PathFeatureInstance[] =
         feat.cad_instances && feat.cad_instances.length > 0
           ? [...feat.cad_instances]
@@ -513,33 +607,6 @@ export class MeasurementPathGenerator {
                 stem_blocked: feat.stem_blocked,
               },
             ];
-
-      if (expectedCount > instances.length && isInternalHole) {
-        const base = instances[0];
-        const halfX = Math.abs(base.center[0]) > 1.0 ? Math.abs(base.center[0]) : Math.max(5.0, (bbox.max[0] - bbox.min[0]) * 0.25);
-        const halfZ = Math.abs(base.center[2]) > 1.0 ? Math.abs(base.center[2]) : Math.max(5.0, (bbox.max[2] - bbox.min[2]) * 0.25);
-        const cy = base.center[1];
-
-        if (expectedCount === 4) {
-          instances = [
-            { ...base, center: [halfX, cy, halfZ] },
-            { ...base, center: [-halfX, cy, halfZ] },
-            { ...base, center: [-halfX, cy, -halfZ] },
-            { ...base, center: [halfX, cy, -halfZ] },
-          ];
-        } else if (expectedCount === 2) {
-          instances = [
-            { ...base, center: [base.center[0], cy, halfZ] },
-            { ...base, center: [base.center[0], cy, -halfZ] },
-          ];
-        } else if (expectedCount === 3) {
-          instances = [
-            { ...base, center: [base.center[0], cy, -halfZ] },
-            { ...base, center: [base.center[0], cy, 0] },
-            { ...base, center: [base.center[0], cy, halfZ] },
-          ];
-        }
-      }
 
       for (const inst of instances) {
         if (inst.center[0] < bbox.min[0] - 1.0 || inst.center[0] > bbox.max[0] + 1.0) {
@@ -617,22 +684,23 @@ export class MeasurementPathGenerator {
 
         if (isYAxis && isExtCyl && nom > 0.5) {
           const useHorizHead = isDeepFeature || nom > 45.0;
-          effectiveAngleLabel = useHorizHead ? 'A0° B90°' : 'A0° B0°';
           effectiveAngleObj = useHorizHead
-            ? { aDeg: 0, bDeg: 90, direction: [-1, 0, 0], label: 'A0° B90°' }
+            ? resolveSidePh10Angle([-1, 0, 0], true)
             : { aDeg: 0, bDeg: 0, direction: [0, -1, 0], label: 'A0° B0°' };
+          effectiveAngleLabel = effectiveAngleObj.label;
 
           const radius = nom / 2.0;
           const cy = Math.max(yMinPart + 1.5, Math.min(yMaxPart - 1.5, center[1]));
           const cx = Math.hypot(center[0], center[2]) < 3.0 ? 0 : center[0];
           const cz = Math.hypot(center[0], center[2]) < 3.0 ? 0 : center[2];
           const ringSafeR = Math.max(safeOuterR, radius + approachDist + 6.0);
+          const orbitR = radius + probeTipRadius + approachDist;
 
           const dirs = [
-            { ux: 1, uz: 0 },
-            { ux: 0, uz: 1 },
-            { ux: -1, uz: 0 },
-            { ux: 0, uz: -1 },
+            { ux: 1, uz: 0, angDeg: 0 },
+            { ux: 0, uz: 1, angDeg: 90 },
+            { ux: -1, uz: 0, angDeg: 180 },
+            { ux: 0, uz: -1, angDeg: 270 },
           ];
 
           featWaypoints.push(
@@ -641,7 +709,7 @@ export class MeasurementPathGenerator {
               'TRAVERSE',
               feat.id,
               subBalloon,
-              useHorizHead ? [-1, 0, 0] : [0, -1, 0],
+              effectiveAngleObj.direction,
               effectiveAngleLabel,
               'SAFE_TRAVERSE',
               150.0
@@ -650,23 +718,40 @@ export class MeasurementPathGenerator {
 
           for (let idx = 0; idx < dirs.length; idx++) {
             const d = dirs[idx];
-            const sDir: [number, number, number] = useHorizHead ? [-d.ux, 0, -d.uz] : [0, -1, 0];
-            const standPos = new THREE.Vector3(cx + d.ux * (radius + probeTipRadius + approachDist), cy, cz + d.uz * (radius + probeTipRadius + approachDist));
+            const dirAngle = useHorizHead
+              ? resolveSidePh10Angle([-d.ux, 0, -d.uz], true)
+              : effectiveAngleObj;
+            const sDir: [number, number, number] = dirAngle.direction;
+            const standPos = new THREE.Vector3(cx + d.ux * orbitR, cy, cz + d.uz * orbitR);
             const touchPos = new THREE.Vector3(cx + d.ux * (radius + probeTipRadius), cy, cz + d.uz * (radius + probeTipRadius));
             const retPos = new THREE.Vector3(cx + d.ux * (radius + probeTipRadius + retractDist), cy, cz + d.uz * (radius + probeTipRadius + retractDist));
             const surfPos: [number, number, number] = [cx + d.ux * radius, cy, cz + d.uz * radius];
 
-            featWaypoints.push(makeWp(standPos, 'TRAVERSE', feat.id, subBalloon, sDir, effectiveAngleLabel, 'APPROACH', 80.0));
-            featWaypoints.push(makeWp(touchPos.clone(), 'TOUCH', feat.id, subBalloon, sDir, effectiveAngleLabel, 'TOUCH', 5.0));
-            featWaypoints.push(makeWp(retPos, 'RETRACT', feat.id, subBalloon, sDir, effectiveAngleLabel, 'RETRACT', 50.0));
+            featWaypoints.push(makeWp(standPos, 'TRAVERSE', feat.id, subBalloon, sDir, dirAngle.label, 'APPROACH', 80.0));
+            featWaypoints.push(makeWp(touchPos.clone(), 'TOUCH', feat.id, subBalloon, sDir, dirAngle.label, 'TOUCH', 5.0));
+            featWaypoints.push(makeWp(retPos, 'RETRACT', feat.id, subBalloon, sDir, dirAngle.label, 'RETRACT', 50.0));
 
             touchRecords.push({
               position: surfPos,
               surfacePoint: surfPos,
               tipCenterPosition: [touchPos.x, touchPos.y, touchPos.z],
               normal: [d.ux, 0, d.uz],
-              ph10Label: effectiveAngleLabel,
+              ph10Label: dirAngle.label,
             });
+
+            if (idx < dirs.length - 1) {
+              for (const arcOffsetDeg of [30, 60]) {
+                const arcRad = ((d.angDeg + arcOffsetDeg) * Math.PI) / 180.0;
+                const arcPos = new THREE.Vector3(
+                  cx + Math.cos(arcRad) * orbitR,
+                  cy,
+                  cz + Math.sin(arcRad) * orbitR
+                );
+                featWaypoints.push(
+                  makeWp(arcPos, 'TRAVERSE', feat.id, subBalloon, sDir, dirAngle.label, 'MOVE_CIRCULAR', 100.0)
+                );
+              }
+            }
           }
 
           featWaypoints.push(
@@ -686,8 +771,6 @@ export class MeasurementPathGenerator {
             isYAxis && (inst.stem_blocked === true || (Math.abs(normal[1]) < 0.5 && center[1] < yMaxPart - 3.0));
 
           if (isSideCrossHole) {
-            effectiveAngleLabel = 'A0° B90°';
-            effectiveAngleObj = { aDeg: 0, bDeg: 90, direction: [-1, 0, 0], label: 'A0° B90°' };
             const radius = Math.min(nom / 2, 20.0);
             const cy = Math.max(yMinPart + 2.0, center[1]);
             const rHoriz = Math.hypot(center[0], center[2]);
@@ -696,13 +779,15 @@ export class MeasurementPathGenerator {
             const tx = center[0];
             const tz = center[2];
             const sDir: [number, number, number] = [-ux, 0, -uz];
+            effectiveAngleObj = resolveSidePh10Angle(sDir, true);
+            effectiveAngleLabel = effectiveAngleObj.label;
 
             const entryOut = new THREE.Vector3(ux * safeOuterR, cy, uz * safeOuterR);
             const holeCenter = new THREE.Vector3(tx, cy, tz);
 
-            featWaypoints.push(makeWp(new THREE.Vector3(ux * safeOuterR, zClearance, uz * safeOuterR), 'TRAVERSE', feat.id, subBalloon, sDir, 'A0° B90°', 'SAFE_TRAVERSE', 150.0));
-            featWaypoints.push(makeWp(entryOut.clone(), 'TRAVERSE', feat.id, subBalloon, sDir, 'A0° B90°', 'PLUNGE_TO_ENTRY', 80.0));
-            featWaypoints.push(makeWp(holeCenter.clone(), 'TRAVERSE', feat.id, subBalloon, sDir, 'A0° B90°', 'AXIAL_ENTRY', 20.0));
+            featWaypoints.push(makeWp(new THREE.Vector3(ux * safeOuterR, zClearance, uz * safeOuterR), 'TRAVERSE', feat.id, subBalloon, sDir, effectiveAngleLabel, 'SAFE_TRAVERSE', 150.0));
+            featWaypoints.push(makeWp(entryOut.clone(), 'TRAVERSE', feat.id, subBalloon, sDir, effectiveAngleLabel, 'PLUNGE_TO_ENTRY', 80.0));
+            featWaypoints.push(makeWp(holeCenter.clone(), 'TRAVERSE', feat.id, subBalloon, sDir, effectiveAngleLabel, 'AXIAL_ENTRY', 20.0));
 
             const perpX = -uz;
             const perpZ = ux;
@@ -718,17 +803,17 @@ export class MeasurementPathGenerator {
                 cy + hd.dy * radius,
                 tz + perpZ * hd.dp * radius
               );
-              featWaypoints.push(makeWp(tp.clone(), 'TOUCH', feat.id, subBalloon, sDir, 'A0° B90°', 'TOUCH', 5.0));
-              featWaypoints.push(makeWp(holeCenter.clone(), 'RETRACT', feat.id, subBalloon, sDir, 'A0° B90°', 'RETRACT', 50.0));
+              featWaypoints.push(makeWp(tp.clone(), 'TOUCH', feat.id, subBalloon, sDir, effectiveAngleLabel, 'TOUCH', 5.0));
+              featWaypoints.push(makeWp(holeCenter.clone(), 'RETRACT', feat.id, subBalloon, sDir, effectiveAngleLabel, 'RETRACT', 50.0));
               touchRecords.push({
                 position: [tp.x, tp.y, tp.z],
                 normal: [-perpX * hd.dp, -hd.dy, -perpZ * hd.dp],
-                ph10Label: 'A0° B90°',
+                ph10Label: effectiveAngleLabel,
               });
             }
 
-            featWaypoints.push(makeWp(entryOut.clone(), 'TRAVERSE', feat.id, subBalloon, sDir, 'A0° B90°', 'AXIAL_EXIT', 50.0));
-            featWaypoints.push(makeWp(new THREE.Vector3(ux * safeOuterR, zClearance, uz * safeOuterR), 'RETRACT', feat.id, subBalloon, sDir, 'A0° B90°', 'RETRACT_TO_SAFE', 150.0));
+            featWaypoints.push(makeWp(entryOut.clone(), 'TRAVERSE', feat.id, subBalloon, sDir, effectiveAngleLabel, 'AXIAL_EXIT', 50.0));
+            featWaypoints.push(makeWp(new THREE.Vector3(ux * safeOuterR, zClearance, uz * safeOuterR), 'RETRACT', feat.id, subBalloon, sDir, effectiveAngleLabel, 'RETRACT_TO_SAFE', 150.0));
           } else {
             const isThread =
               feat.type === 'THREAD' ||
@@ -880,15 +965,14 @@ export class MeasurementPathGenerator {
             ph10Label: 'A0° B0°',
           });
         } else if (isYAxis && isDeepFeature && Math.abs(normal[1]) < 0.35 && (Math.abs(normal[0]) > 0.7 || Math.abs(normal[2]) > 0.7)) {
-          effectiveAngleLabel = 'A0° B90°';
-          effectiveAngleObj = { aDeg: 0, bDeg: 90, direction: [-1, 0, 0], label: 'A0° B90°' };
-
           const cy = Math.max(yMinFloor + 1.2, center[1]);
           const ux = Math.abs(normal[0]) > 0.1 ? Math.sign(normal[0]) : 1.0;
           const uz = Math.abs(normal[2]) > 0.1 ? Math.sign(normal[2]) : 0.0;
           const tx = center[0];
           const tz = center[2];
           const sDir: [number, number, number] = [-ux, 0, -uz];
+          effectiveAngleObj = resolveSidePh10Angle(sDir, true);
+          effectiveAngleLabel = effectiveAngleObj.label;
 
           const surfPos: [number, number, number] = [tx, cy, tz];
           const tipCenterPos = new THREE.Vector3(tx + ux * probeTipRadius, cy, tz + uz * probeTipRadius);
@@ -897,20 +981,20 @@ export class MeasurementPathGenerator {
           const outOverhead = new THREE.Vector3(ux * safeOuterR, zClearance, uz * safeOuterR);
           const outLevel = new THREE.Vector3(ux * safeOuterR, cy, uz * safeOuterR);
 
-          featWaypoints.push(makeWp(outOverhead.clone(), 'TRAVERSE', feat.id, subBalloon, sDir, 'A0° B90°', 'SAFE_TRAVERSE', 150.0));
-          featWaypoints.push(makeWp(outLevel.clone(), 'TRAVERSE', feat.id, subBalloon, sDir, 'A0° B90°', 'APPROACH', 80.0));
-          featWaypoints.push(makeWp(standPos, 'TRAVERSE', feat.id, subBalloon, sDir, 'A0° B90°', 'APPROACH', 80.0));
-          featWaypoints.push(makeWp(tipCenterPos.clone(), 'TOUCH', feat.id, subBalloon, sDir, 'A0° B90°', 'TOUCH', 5.0));
-          featWaypoints.push(makeWp(retPos, 'RETRACT', feat.id, subBalloon, sDir, 'A0° B90°', 'RETRACT', 50.0));
-          featWaypoints.push(makeWp(outLevel.clone(), 'TRAVERSE', feat.id, subBalloon, sDir, 'A0° B90°', 'APPROACH', 80.0));
-          featWaypoints.push(makeWp(outOverhead.clone(), 'RETRACT', feat.id, subBalloon, sDir, 'A0° B90°', 'RETRACT_TO_SAFE', 150.0));
+          featWaypoints.push(makeWp(outOverhead.clone(), 'TRAVERSE', feat.id, subBalloon, sDir, effectiveAngleLabel, 'SAFE_TRAVERSE', 150.0));
+          featWaypoints.push(makeWp(outLevel.clone(), 'TRAVERSE', feat.id, subBalloon, sDir, effectiveAngleLabel, 'APPROACH', 80.0));
+          featWaypoints.push(makeWp(standPos, 'TRAVERSE', feat.id, subBalloon, sDir, effectiveAngleLabel, 'APPROACH', 80.0));
+          featWaypoints.push(makeWp(tipCenterPos.clone(), 'TOUCH', feat.id, subBalloon, sDir, effectiveAngleLabel, 'TOUCH', 5.0));
+          featWaypoints.push(makeWp(retPos, 'RETRACT', feat.id, subBalloon, sDir, effectiveAngleLabel, 'RETRACT', 50.0));
+          featWaypoints.push(makeWp(outLevel.clone(), 'TRAVERSE', feat.id, subBalloon, sDir, effectiveAngleLabel, 'APPROACH', 80.0));
+          featWaypoints.push(makeWp(outOverhead.clone(), 'RETRACT', feat.id, subBalloon, sDir, effectiveAngleLabel, 'RETRACT_TO_SAFE', 150.0));
 
           touchRecords.push({
             position: surfPos,
             surfacePoint: surfPos,
             tipCenterPosition: [tipCenterPos.x, tipCenterPos.y, tipCenterPos.z],
             normal: [ux, 0, uz],
-            ph10Label: 'A0° B90°',
+            ph10Label: effectiveAngleLabel,
           });
         } else if (feat.faceA_center && feat.faceB_center) {
           const fnA = feat.faceA_normal || normal;

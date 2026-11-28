@@ -1,4 +1,5 @@
 import type { InspectionDimension } from './InspectionSynchronizer';
+import { computeAs9102Sha256, exportAs9102ToXlsxBuffer } from './As9102ExcelExporter';
 
 export interface As9102Form1Dto {
   partNumber: string;
@@ -133,5 +134,17 @@ export class AS9102ReportGenerator {
     lines.push(`### FAI SUMMARY: ${pkg.passedCharacteristics} / ${pkg.totalCharacteristics} PASS (${pkg.failedCharacteristics === 0 ? 'CONFORMANT - SHIP CERTIFIED' : 'NON-CONFORMANCE DETECTED'})`);
 
     return lines.join('\n');
+  }
+
+  public static async signReportPackage(pkg: As9102ReportDto): Promise<As9102ReportDto> {
+    const sha256 = await computeAs9102Sha256(pkg);
+    return {
+      ...pkg,
+      digitalSignatureSha256: sha256,
+    };
+  }
+
+  public static async generateExcelBuffer(pkg: As9102ReportDto): Promise<Uint8Array> {
+    return exportAs9102ToXlsxBuffer(pkg);
   }
 }

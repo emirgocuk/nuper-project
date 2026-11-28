@@ -8,24 +8,35 @@ build123d==0.13.0
 
 # 2. 2D Teknik Resim Vektör & Render Çekirdeği
 pymupdf==1.28.2
+ezdxf==1.4.5
 
 # 3. Yerel OCR Çekirdeği (Taranmış / Raster Teknik Resimler)
 rapidocr-onnxruntime==1.2.3
 onnxruntime==1.30.0
 
-# 4. Sayısal İşleme, Veri Doğrulama ve Tip Yönetimi
+# 4. Sayısal İşleme, Optimizasyon, Belirsizlik ve Birim Güvenliği
 numpy==2.2.6
+scipy==1.16.3
+uncertainties==3.2.3
 pydantic==2.12.5
 jsonschema==4.26.0
+pint==0.26.2
 
 # 5. Doğrulama ve Birim Testler
 pytest==9.1.1
 
-# 6. 3D Mesh, Raycast ve Çarpışma Motoru (FCL)
+# 6. 3D Mesh, Raycast, Nokta Bulutu, Çarpışma Motoru ve Rota Optimizasyonu (FCL + Open3D + OR-Tools)
 trimesh==5.2.2
 rtree==1.4.1
 python-fcl==0.7.0.11
+open3d==0.20.0
+ortools==9.15.6755
+sqlite-vec==0.1.9
 
 # 7. 2D Doküman Düzen ve Tablo Maskeleme (TableFormer)
 docling==2.154.0
+
+# 8. Endüstriyel Raporlama ve QIF 3.0 Şema Doğrulama (AS9102 + ISO 23952)
+openpyxl==3.1.5
+xmlschema==4.3.2
 

@@ -1,8 +1,12 @@
+import importlib.util
 import json
 import math
 import os
 import sqlite3
+import struct
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+SQLITE_VEC_AVAILABLE: bool = importlib.util.find_spec("sqlite_vec") is not None
 
 FEATURE_VECTOR_KEYS = (
     "bbox_x",
@@ -77,6 +81,84 @@ def cosine_similarity(
     return max(0.0, min(1.0, float(sim)))
 
 
+def _load_sqlite_vec(conn: sqlite3.Connection) -> bool:
+    if not SQLITE_VEC_AVAILABLE:
+        return False
+    try:
+        import sqlite_vec
+
+        conn.enable_load_extension(True)
+        try:
+            sqlite_vec.load(conn)
+        finally:
+            conn.enable_load_extension(False)
+        return True
+    except Exception:
+        return False
+
+
+def _pack_f32_unit_vector(vec: Sequence[float]) -> Tuple[bytes, List[float]]:
+    raw = [float(v) for v in vec]
+    norm = math.sqrt(sum(v * v for v in raw))
+    if norm > 1e-12:
+        unit = [v / norm for v in raw]
+    else:
+        unit = [1.0 if i == 0 else 0.0 for i in range(len(raw))]
+    blob = struct.pack(f"<{len(unit)}f", *unit)
+    return blob, unit
+
+
+def extract_aag_embedding_vector(aag_data: Dict[str, Any], dim: int = 16) -> List[float]:
+    """Convert an AAG graph dictionary from aag_exporter into a fixed-dimension descriptor vector."""
+    nodes = aag_data.get("nodes") or []
+    edges = aag_data.get("edges") or []
+    n_nodes = max(len(nodes), 1)
+    n_edges = max(len(edges), 1)
+
+    surf_types = ("PLANE", "CYLINDER", "CONE", "SPHERE", "TORUS", "BSPLINE")
+    surf_counts = {s: 0 for s in surf_types}
+    areas: List[float] = []
+    for node in nodes:
+        st = str(node.get("surface_type", "OTHER")).upper()
+        if st in surf_counts:
+            surf_counts[st] += 1
+        areas.append(max(0.0, float(node.get("area", 0.0))))
+
+    convex_count = sum(1 for e in edges if str(e.get("convexity", "")).upper() == "CONVEX")
+    concave_count = sum(1 for e in edges if str(e.get("convexity", "")).upper() == "CONCAVE")
+    smooth_count = sum(1 for e in edges if str(e.get("convexity", "")).upper() == "SMOOTH")
+    angles = [float(e.get("dihedral_angle_deg", 0.0)) for e in edges]
+
+    mean_angle = sum(angles) / n_edges if angles else 0.0
+    var_angle = sum((a - mean_angle) ** 2 for a in angles) / n_edges if angles else 0.0
+    total_area = sum(areas)
+    mean_area = total_area / n_nodes
+    max_area = max(areas) if areas else 0.0
+    mean_degree = (2.0 * len(edges)) / n_nodes
+
+    base = [
+        math.log1p(len(nodes)) / 6.0,
+        math.log1p(len(edges)) / 7.0,
+        surf_counts["PLANE"] / n_nodes,
+        surf_counts["CYLINDER"] / n_nodes,
+        surf_counts["CONE"] / n_nodes,
+        surf_counts["SPHERE"] / n_nodes,
+        surf_counts["TORUS"] / n_nodes,
+        surf_counts["BSPLINE"] / n_nodes,
+        convex_count / n_edges,
+        concave_count / n_edges,
+        smooth_count / n_edges,
+        math.log1p(total_area) / 14.0,
+        math.log1p(mean_area) / 10.0,
+        math.log1p(max_area) / 12.0,
+        mean_angle / 180.0,
+        min(1.0, math.sqrt(var_angle) / 180.0 + mean_degree / 20.0),
+    ]
+    if dim <= len(base):
+        return [round(v, 6) for v in base[:dim]]
+    return [round(v, 6) for v in base] + [0.0] * (dim - len(base))
+
+
 class PartSetupDatabase:
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = db_path or ":memory:"
@@ -84,6 +166,7 @@ class PartSetupDatabase:
             os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = sqlite3.Row
+        self._vec_enabled = _load_sqlite_vec(self.conn)
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -116,6 +199,142 @@ class PartSetupDatabase:
                 )
                 """
             )
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS part_embeddings_meta (
+                    rowid_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    part_id TEXT UNIQUE NOT NULL,
+                    part_name TEXT NOT NULL,
+                    dim INTEGER NOT NULL,
+                    vector_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL
+                )
+                """
+            )
+
+    def _ensure_vec_table(self, dim: int) -> str:
+        table_name = f"part_embeddings_vec_{int(dim)}"
+        if self._vec_enabled:
+            self.conn.execute(
+                f"CREATE VIRTUAL TABLE IF NOT EXISTS {table_name} USING vec0(embedding float[{int(dim)}])"
+            )
+        return table_name
+
+    def register_part_embedding(
+        self,
+        part_id: str,
+        part_name: str,
+        embedding: Sequence[float],
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Store a normalized geometry/AAG embedding in metadata and sqlite-vec vec0 index."""
+        dim = len(embedding)
+        if dim <= 0:
+            raise ValueError("Embedding vector must not be empty")
+        blob, unit_vec = _pack_f32_unit_vector(embedding)
+        meta_json = json.dumps(metadata or {})
+        vec_json = json.dumps([round(v, 6) for v in unit_vec])
+
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO part_embeddings_meta (part_id, part_name, dim, vector_json, metadata_json)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(part_id) DO UPDATE SET
+                    part_name = excluded.part_name,
+                    dim = excluded.dim,
+                    vector_json = excluded.vector_json,
+                    metadata_json = excluded.metadata_json
+                """,
+                (part_id, part_name, dim, vec_json, meta_json),
+            )
+            row = self.conn.execute(
+                "SELECT rowid_id FROM part_embeddings_meta WHERE part_id = ?", (part_id,)
+            ).fetchone()
+            if self._vec_enabled and row is not None:
+                vec_table = self._ensure_vec_table(dim)
+                rid = int(row["rowid_id"])
+                self.conn.execute(f"DELETE FROM {vec_table} WHERE rowid = ?", (rid,))
+                self.conn.execute(
+                    f"INSERT INTO {vec_table}(rowid, embedding) VALUES (?, ?)",
+                    (rid, blob),
+                )
+
+    def query_similar_embeddings(
+        self,
+        query_embedding: Sequence[float],
+        top_k: int = 5,
+        min_similarity: float = 0.0,
+    ) -> List[Dict[str, Any]]:
+        """Run fast KNN vector similarity lookup via sqlite-vec (or cosine fallback)."""
+        dim = len(query_embedding)
+        if dim <= 0 or top_k <= 0:
+            return []
+        blob, q_unit = _pack_f32_unit_vector(query_embedding)
+
+        if self._vec_enabled:
+            vec_table = f"part_embeddings_vec_{int(dim)}"
+            exists = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?", (vec_table,)
+            ).fetchone()
+            if exists is None:
+                return []
+            total_row = self.conn.execute(
+                "SELECT COUNT(*) FROM part_embeddings_meta WHERE dim = ?", (dim,)
+            ).fetchone()
+            available_count = int(total_row[0]) if total_row else 0
+            if available_count == 0:
+                return []
+            k_limit = min(int(top_k), available_count)
+            knn_rows = self.conn.execute(
+                f"SELECT rowid, distance FROM {vec_table} WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                (blob, k_limit),
+            ).fetchall()
+            results: List[Dict[str, Any]] = []
+            for kr in knn_rows:
+                meta_row = self.conn.execute(
+                    "SELECT part_id, part_name, metadata_json FROM part_embeddings_meta WHERE rowid_id = ?",
+                    (int(kr["rowid"]),),
+                ).fetchone()
+                if meta_row is None:
+                    continue
+                dist = float(kr["distance"])
+                sim = max(0.0, min(1.0, 1.0 - (dist * dist) / 2.0))
+                if sim >= min_similarity:
+                    results.append(
+                        {
+                            "part_id": meta_row["part_id"],
+                            "part_name": meta_row["part_name"],
+                            "similarity": round(sim, 6),
+                            "distance": round(dist, 6),
+                            "metadata": json.loads(meta_row["metadata_json"]),
+                            "backend": "sqlite_vec",
+                        }
+                    )
+            return results
+
+        rows = self.conn.execute(
+            "SELECT part_id, part_name, vector_json, metadata_json FROM part_embeddings_meta WHERE dim = ?",
+            (dim,),
+        ).fetchall()
+        fallback_results: List[Dict[str, Any]] = []
+        for row in rows:
+            cand = json.loads(row["vector_json"])
+            dot = sum(a * b for a, b in zip(q_unit, cand))
+            sim = max(0.0, min(1.0, float(dot)))
+            if sim >= min_similarity:
+                fallback_results.append(
+                    {
+                        "part_id": row["part_id"],
+                        "part_name": row["part_name"],
+                        "similarity": round(sim, 6),
+                        "distance": round(math.sqrt(max(0.0, 2.0 * (1.0 - sim))), 6),
+                        "metadata": json.loads(row["metadata_json"]),
+                        "backend": "python_fallback",
+                    }
+                )
+        fallback_results.sort(key=lambda r: r["similarity"], reverse=True)
+        return fallback_results[:top_k]
 
     def register_setup(
         self,

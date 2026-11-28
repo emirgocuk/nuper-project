@@ -33,7 +33,9 @@
   "license": "Proprietary",
   "dependencies": {
     "electron": "^44.4.5",
-    "occt-import-js": "^0.0.23"
+    "exceljs": "^4.4.0",
+    "occt-import-js": "^0.0.23",
+    "three-mesh-bvh": "^0.10.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",

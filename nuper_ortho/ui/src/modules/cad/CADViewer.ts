@@ -5,6 +5,7 @@ import { SetupPrep, type BoundingBoxEnvelope, type SetupPrepOptions } from './ut
 import { type GeneratedMeasurementPlan } from './utils/MeasurementPathGenerator';
 import type { CadMetadata } from '../../types/generated/cad_metadata';
 import { extractFaceDetailsFromHit, type SelectedFaceDetails } from './utils/StylusSelector';
+import { attachGeometryBvh, disposeGeometryBvh, enableBvhRaycasting } from './utils/ScanToCadHeatmap';
 
 export interface CADViewerOptions {
   antialias?: boolean;
@@ -33,6 +34,8 @@ export class CADViewer {
   private canvasClickHandler: ((e: MouseEvent) => void) | null = null;
 
   constructor(options: CADViewerOptions = {}) {
+    enableBvhRaycasting();
+    (this.raycaster as THREE.Raycaster & { firstHitOnly?: boolean }).firstHitOnly = true;
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(options.backgroundColor ?? 0xf1f5f9);
 
@@ -209,9 +212,11 @@ export class CADViewer {
       this.canonicalizePartOrientation(geometry);
     }
 
+    disposeGeometryBvh(this.currentGeometry);
     this.currentGeometry = geometry;
 
     SceneCleaner.disposeNode(this.modelGroup);
+    attachGeometryBvh(geometry);
 
     const material = new THREE.MeshStandardMaterial({
       color: 0x94a3b8,
@@ -537,6 +542,8 @@ export class CADViewer {
     }
     this.featureSelectedListeners = [];
 
+    disposeGeometryBvh(this.currentGeometry);
+    this.currentGeometry = null;
     SceneCleaner.disposeNode(this.trajectoryGroup);
     SceneCleaner.disposeNode(this.highlightGroup);
     SceneCleaner.disposeNode(this.modelGroup);

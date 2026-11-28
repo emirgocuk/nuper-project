@@ -350,5 +350,57 @@ describe('MeasurementPathGenerator — Otomatik CMM Ölçüm Yolu ve Dokunma Nok
       }
     }
   });
+
+  it('yan unsurlarda asla fiziksel olarak geçersiz A0° B90° üretmez ve gerçek A90° açısı atar', () => {
+    const sideHole: PathFeatureInput = {
+      id: 201,
+      balloon: '#201',
+      type: 'DIAMETER',
+      type_label: 'Yan Delik',
+      nominal: 6.0,
+      cad_center: [25, 10, 0],
+      cad_normal: [1, 0, 0],
+      cad_instances: [{ center: [25, 10, 0], normal: [1, 0, 0], stem_blocked: true }],
+      operation: 'OP10',
+    };
+    const plan = MeasurementPathGenerator.generatePlan([sideHole], mockBbox, { verticalAxis: 'Y' });
+    expect(plan.featurePaths[0].ph10Angle.label).not.toBe('A0° B90°');
+    expect(plan.featurePaths[0].ph10Angle.aDeg).toBeCloseTo(90, 1);
+  });
+
+  it('dış silindir (boss) çevresinde parçayı kesmemek için MOVE_CIRCULAR yay noktaları üretir', () => {
+    const extBoss: PathFeatureInput = {
+      id: 202,
+      balloon: '#202',
+      type: 'DIAMETER',
+      feature_type: 'EXTERNAL_CYLINDER',
+      nominal: 30.0,
+      cad_center: [0, 15, 0],
+      cad_normal: [0, 1, 0],
+      operation: 'OP10',
+    };
+    const plan = MeasurementPathGenerator.generatePlan([extBoss], { min: [-30, 0, -30], max: [30, 30, 30] }, { verticalAxis: 'Y' });
+    const circularWps = plan.allWaypoints.filter((w) => (w as { subPhase?: string }).subPhase === 'MOVE_CIRCULAR');
+    expect(circularWps.length).toBeGreaterThanOrEqual(6);
+    for (const wp of circularWps) {
+      expect(Math.hypot(wp.position.x, wp.position.z)).toBeGreaterThan(16.0);
+    }
+  });
+
+  it('fromCertifiedPythonPlan ile Python B-Rep/FCL sertifikalı rotasını UI planına çevirir', () => {
+    const converted = MeasurementPathGenerator.fromCertifiedPythonPlan({
+      operation: 'OP10',
+      bbox_cmm: { min: [-30, -20, 20], max: [30, 20, 60] },
+      safe_index_z: 125,
+      waypoints: [
+        { sub_phase: 'HOME', position: [0, 0, 125], ph10_angle: 'A0B0', feed_rate: 150 },
+        { sub_phase: 'TOUCH', position: [10, 0, 45], ph10_angle: 'A0B0', feature_id: 1, balloon: '#1', feed_rate: 5 },
+      ],
+    });
+    expect(converted.allWaypoints).toHaveLength(2);
+    expect(converted.featurePaths).toHaveLength(1);
+    expect(converted.featurePaths[0].touchPoints).toHaveLength(1);
+    expect(converted.safeIndexZ).toBe(125);
+  });
 });
 

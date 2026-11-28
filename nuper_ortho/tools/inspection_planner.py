@@ -27,6 +27,8 @@ try:
         compute_raycast_standoff_supports,
         plan_rrt_star_path,
     )
+    from tools.extractor.route_optimizer import optimize_cmm_feature_sequence
+    from tools.extractor.cmm_toolpath_engine import plan_collision_free_cmm_program_from_step
 except ImportError:
     from extractor.collision_engine import (
         CmmCollisionEngine,
@@ -35,6 +37,8 @@ except ImportError:
         compute_raycast_standoff_supports,
         plan_rrt_star_path,
     )
+    from extractor.route_optimizer import optimize_cmm_feature_sequence
+    from extractor.cmm_toolpath_engine import plan_collision_free_cmm_program_from_step
 
 
 def parse_datums_from_gdt(gdt_str: Optional[str]) -> List[str]:
@@ -124,6 +128,7 @@ def generate_cmm_waypoints(
     cad_metadata: Optional[Dict[str, Any]] = None,
     fixture_obstacles: Optional[List[Dict[str, Any]]] = None,
     safety_margin: float = 1.0,
+    optimize_route: bool = True,
 ) -> List[Dict[str, Any]]:
     min_pt = bbox.get("min", [0.0, 0.0, 0.0])
     max_pt = bbox.get("max", [100.0, 100.0, 50.0])
@@ -133,10 +138,21 @@ def generate_cmm_waypoints(
     waypoints: List[Dict[str, Any]] = []
     current_angle = "A0B0"
 
-    for feat in features:
+    valid_features = [
+        feat
+        for feat in features
+        if (feat.get("center") or feat.get("cad_center")) and (feat.get("center") or feat.get("cad_center")) != [0.0, 0.0, 0.0]
+    ]
+    if optimize_route and len(valid_features) > 1:
+        opt_res = optimize_cmm_feature_sequence(
+            valid_features,
+            start_pos=(float(min_pt[0]), float(min_pt[1]), safe_z),
+            start_angle=current_angle,
+        )
+        valid_features = opt_res["ordered_features"]
+
+    for feat in valid_features:
         center = feat.get("center") or feat.get("cad_center")
-        if not center or center == [0.0, 0.0, 0.0]:
-            continue
         is_hole = feat.get("feature_type") == "INTERNAL_CYLINDER" or feat.get("type") == "DIAMETER"
         dia = float(feat.get("nominal_dimension") or feat.get("nominal") or 10.0)
         radius = dia / 2.0
@@ -549,8 +565,43 @@ def generate_inspection_plan(
     )
 
 
+def generate_certified_step_toolpath(
+    step_path: str,
+    features: Optional[List[Dict[str, Any]]] = None,
+    standoff_height: float = 20.0,
+    probe_tip_radius: float = 1.0,
+    clearance_margin: float = 25.0,
+) -> Dict[str, Any]:
+    return plan_collision_free_cmm_program_from_step(
+        step_path=step_path,
+        features=features,
+        standoff_height=standoff_height,
+        probe_tip_radius=probe_tip_radius,
+        clearance_margin=clearance_margin,
+    )
+
+
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
+    if len(sys.argv) > 1 and sys.argv[1] == "--stdin":
+        raw_input = sys.stdin.read()
+        data = json.loads(raw_input) if raw_input.strip() else {}
+        if data.get("mode") == "certified_toolpath" and data.get("step_path"):
+            print(
+                json.dumps(
+                    generate_certified_step_toolpath(
+                        step_path=str(data["step_path"]),
+                        features=data.get("features"),
+                        standoff_height=float(data.get("standoff_height", 20.0)),
+                        probe_tip_radius=float(data.get("probe_tip_radius", 1.0)),
+                        clearance_margin=float(data.get("clearance_margin", 25.0)),
+                    ),
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            plan = generate_inspection_plan(data)
+            print(plan.model_dump_json(indent=2))
+    elif len(sys.argv) > 1:
         input_path = sys.argv[1]
         with open(input_path, "r", encoding="utf-8") as f:
             data = json.load(f)
